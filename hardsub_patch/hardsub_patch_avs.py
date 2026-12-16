@@ -4,11 +4,12 @@ hardsub_patch_avs.py - 视频区段替换核心模块（AVS / RAW+字幕）
 
 核心设计（避免接缝卡顿与音画不同步）：
 - 音频不拆分：替换区间与原片等长，整条原音频直接 copy 封装，接缝零偏移
-- 纯视频分段：三段均为纯视频流，拼接后再与原音频一步封装
+- 多区段批处理：支持一次传入多组替换区间，自动关键帧对齐、重叠合并、单次扫描与单次封装
 - 参数对齐原片：保留精确分数帧率（CFR）、精确分段帧数、profile/level/pix_fmt/色彩/SAR
 - 高速单次探测：通过 ffprobe packet 元数据单次扫描获取关键帧与精确帧数，并自动检测 GOP
 - 自动 AVS 渲染：显式加载 LSMASHSource + VSFilterMod（TextSubMod），通过 Trim 随机寻址提速
 - 绿色便携兼容：优先加载程序自带 runtime/ 中的 FFmpeg、AviSynth.dll 与插件，兼容中文路径
+- 编码器增强：支持 libx264 / libx265 / h264_nvenc / hevc_nvenc / h264_qsv / hevc_qsv 与实时进度回调
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import argparse
 import ctypes
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -29,6 +31,13 @@ from typing import Any, Callable
 
 class PatchCancelledError(RuntimeError):
     """用户主动取消处理任务时抛出。"""
+
+
+ProgressCallback = Callable[[float, str, str], None]
+
+_RE_FFMPEG_FRAME = re.compile(r'frame=\s*(\d+)')
+_RE_FFMPEG_SPEED = re.compile(r'speed=\s*([^\s]+)')
+_RE_LWI_PERCENT = re.compile(r'Creating lwi index file\s+(\d+)%')
 
 
 # ==================== 运行环境与绿色便携目录探测 ====================
@@ -197,6 +206,15 @@ def parse_time(value: int | float | str) -> float:
     return float(text)
 
 
+def format_timestamp(seconds: float) -> str:
+    """将秒数格式化为 H:MM:SS.ms（保留 2 位小数）。"""
+    total = max(0.0, float(seconds))
+    hours = int(total // 3600)
+    minutes = int((total % 3600) // 60)
+    secs = total % 60
+    return f'{hours}:{minutes:02d}:{secs:05.2f}'
+
+
 def parse_fps_fraction(rate: str | None) -> Fraction | None:
     """将 '24000/1001' 等帧率字符串解析为 Fraction，无效时返回 None。"""
     if not rate or rate in ('0/0', 'N/A'):
@@ -286,6 +304,31 @@ def probe_video(path: str) -> tuple[dict[str, Any], float]:
     return stream, duration
 
 
+def check_raw_compatibility(input_stream: dict[str, Any], raw_video: str) -> list[str]:
+    """检查 RAW 源片与输入成品视频的分辨率、帧率一致性，返回告警列表。"""
+    warnings: list[str] = []
+    try:
+        raw_stream, _ = probe_video(raw_video)
+    except Exception as exc:
+        warnings.append(f'无法探测 RAW 源片信息：{exc}')
+        return warnings
+
+    in_res = (input_stream.get('width'), input_stream.get('height'))
+    raw_res = (raw_stream.get('width'), raw_stream.get('height'))
+    if all(in_res) and all(raw_res) and in_res != raw_res:
+        warnings.append(
+            f'警告：RAW 分辨率 ({raw_res[0]}x{raw_res[1]}) 与原片 ({in_res[0]}x{in_res[1]}) 不一致，拼接可能导致花屏或播放异常！'
+        )
+
+    in_fps = float(input_stream.get('_fps') or 0)
+    raw_fps = float(raw_stream.get('_fps') or 0)
+    if in_fps > 0 and raw_fps > 0 and abs(in_fps - raw_fps) > 0.05:
+        warnings.append(
+            f'警告：RAW 帧率 ({raw_fps:.3f}fps) 与原片 ({in_fps:.3f}fps) 差异较大，已自动按原片帧率强制 CFR 对齐。'
+        )
+    return warnings
+
+
 def probe_video_packets(path: str) -> tuple[list[float], list[float]]:
     """
     仅读取视频流 packet 元数据（不解码视频帧），一次性获取全部帧 PTS 与关键帧 PTS。
@@ -365,35 +408,96 @@ def find_keyframe_bounds(kf_times: list[float], start: float, end: float, durati
     return seek_start, seek_end
 
 
-def _compute_segment_frames(
+def plan_segments(
+    intervals: list[tuple[float, float]],
+    kf_times: list[float],
     all_pts: list[float],
-    seek_start: float,
-    seek_end: float,
     duration: float,
     fps: float,
-) -> tuple[int, int, int, int]:
+) -> tuple[list[dict[str, Any]], int, list[tuple[float, float]]]:
     """
-    计算 Part1 / Part2 / Part3 的精确帧数与总帧数。
+    将多组用户区间对齐到关键帧、自动合并重叠/相邻区间，并生成覆盖全片的精确分段计划。
 
-    优先基于实际 packet PTS 计数，避免 23.976fps 下浮点估算出现 ±1 帧接缝偏差；
-    无 packet 数据时回退为 duration * fps 估算。
+    Returns:
+        (segments, total_frames, merged_encode_bounds)
+        其中 segments 中每个元素为:
+        {
+            'kind': 'copy' | 'encode',
+            'start_time': float,
+            'end_time': float,
+            'start_frame': int,
+            'frame_count': int,
+            'is_tail': bool,
+        }
     """
     eps = 0.5 / max(fps, 1.0)
-    has_part1 = seek_start > eps
-    has_part3 = seek_end < duration - max(0.01, eps)
 
-    if all_pts:
-        total_frames = len(all_pts)
-        part1_frames = sum(1 for ts in all_pts if ts < seek_start - eps) if has_part1 else 0
-        part3_frames = sum(1 for ts in all_pts if ts >= seek_end - eps) if has_part3 else 0
-        part2_frames = max(1, total_frames - part1_frames - part3_frames)
-        return part1_frames, part2_frames, part3_frames, total_frames
+    # 1. 对齐到关键帧并排序合并重叠/相邻区间
+    aligned = sorted(find_keyframe_bounds(kf_times, s, e, duration) for s, e in intervals)
+    merged: list[tuple[float, float]] = []
+    for s, e in aligned:
+        if not merged or s > merged[-1][1] + eps:
+            merged.append((s, e))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
 
-    total_frames = max(1, round(duration * fps))
-    part1_frames = round(seek_start * fps) if has_part1 else 0
-    part3_frames = round((duration - seek_end) * fps) if has_part3 else 0
-    part2_frames = max(1, total_frames - part1_frames - part3_frames)
-    return part1_frames, part2_frames, part3_frames, total_frames
+    # 2. 基于实际 PTS 计算总帧数与每个时间边界对应的精确帧索引
+    total_frames = len(all_pts) if all_pts else max(1, round(duration * fps))
+
+    def _frame_index_at(ts: float) -> int:
+        if ts <= eps:
+            return 0
+        if ts >= duration - max(0.01, eps):
+            return total_frames
+        if all_pts:
+            # 统计严格早于 ts（带半帧容差）的帧数量，与关键帧位置精确对应
+            return sum(1 for p in all_pts if p < ts - eps)
+        return max(0, min(total_frames, round(ts * fps)))
+
+    # 3. 构造交替的 copy / encode 分段列表，保证所有段 frame_count 之和严格等于 total_frames
+    segments: list[dict[str, Any]] = []
+    cursor_time = 0.0
+    cursor_frame = 0
+
+    for enc_start, enc_end in merged:
+        f_start = max(cursor_frame, _frame_index_at(enc_start))
+        f_end = max(f_start + 1, _frame_index_at(enc_end))
+        f_end = min(total_frames, f_end)
+
+        if f_start > cursor_frame:
+            segments.append({
+                'kind': 'copy',
+                'start_time': cursor_time,
+                'end_time': enc_start,
+                'start_frame': cursor_frame,
+                'frame_count': f_start - cursor_frame,
+                'is_tail': False,
+            })
+
+        if f_end > f_start:
+            segments.append({
+                'kind': 'encode',
+                'start_time': enc_start,
+                'end_time': enc_end,
+                'start_frame': f_start,
+                'frame_count': f_end - f_start,
+                'is_tail': f_end >= total_frames,
+            })
+
+        cursor_time = enc_end
+        cursor_frame = f_end
+
+    if cursor_frame < total_frames:
+        segments.append({
+            'kind': 'copy',
+            'start_time': cursor_time,
+            'end_time': duration,
+            'start_frame': cursor_frame,
+            'frame_count': total_frames - cursor_frame,
+            'is_tail': True,
+        })
+
+    return segments, total_frames, merged
 
 
 # ==================== 编码参数构造 ====================
@@ -412,6 +516,17 @@ _HEVC_PROFILE = {
     'main': 'main',
     'main 10': 'main10',
     'main still picture': 'mainstillpicture',
+}
+_NVENC_PRESET_MAP = {
+    'ultrafast': 'p1',
+    'superfast': 'p2',
+    'veryfast': 'p2',
+    'faster': 'p3',
+    'fast': 'p4',
+    'medium': 'p5',
+    'slow': 'p6',
+    'slower': 'p6',
+    'veryslow': 'p7',
 }
 
 
@@ -487,7 +602,7 @@ def build_encoder_args(
     extra: str | None = None,
     gop: int = 0,
 ) -> list[str]:
-    """构造与原片尽量对齐的视频编码参数列表（用于接缝处 SPS/PPS 与帧率一致）。"""
+    """构造与原片尽量对齐的视频编码参数列表（支持软件 x264/x265 及硬件 NVENC/QSV）。"""
     if crf in (None, ''):
         crf = None
     codec = (stream.get('codec_name') or 'h264').lower()
@@ -495,15 +610,30 @@ def build_encoder_args(
         encoder = {'h264': 'libx264', 'hevc': 'libx265', 'mpeg4': 'mpeg4'}.get(codec, 'libx264')
     enc_lower = encoder.lower()
 
+    is_nvenc = 'nvenc' in enc_lower
+    is_qsv = 'qsv' in enc_lower
+    is_x264 = 'libx264' in enc_lower
+    is_x265 = 'libx265' in enc_lower
+
     extra_tokens = shlex.split(extra.strip()) if extra and extra.strip() else []
     args = [encoder]
 
-    # 仅支持 -preset 的编码器传入预设（mpeg4 等不支持）
-    if preset and any(tag in enc_lower for tag in ('264', '265', 'hevc', 'nvenc')):
-        args += ['-preset', preset]
+    # 预设参数映射
+    if preset:
+        if is_nvenc:
+            nv_preset = _NVENC_PRESET_MAP.get(preset.lower(), preset)
+            args += ['-preset', nv_preset]
+        elif is_x264 or is_x265 or is_qsv:
+            args += ['-preset', preset]
 
+    # 码率 / 质量控制
     if crf is not None:
-        args += ['-crf', str(crf)]
+        if is_nvenc:
+            args += ['-rc', 'vbr', '-cq', str(crf), '-b:v', '0']
+        elif is_qsv:
+            args += ['-global_quality', str(crf)]
+        else:
+            args += ['-crf', str(crf)]
     else:
         bit_rate = stream.get('bit_rate') or stream.get('_estimated_bit_rate')
         if bit_rate and str(bit_rate).isdigit() and int(bit_rate) > 0:
@@ -513,10 +643,10 @@ def build_encoder_args(
                     '（建议手动开启 CRF 以获得更稳定画质）'
                 )
             args += ['-b:v', str(bit_rate)]
-        elif '-b:v' not in extra_tokens and '-crf' not in extra_tokens:
+        elif not any(flag in extra_tokens for flag in ('-b:v', '-crf', '-cq', '-global_quality')):
             raise ValueError(
                 '未指定 CRF 且无法从输入视频获取有效码率。'
-                '请使用 --crf 指定 CRF 值，或通过 --extra 手动传入 -b:v 码率参数。'
+                '请使用 --crf 指定质量值，或通过 --extra 手动传入 -b:v 码率参数。'
             )
 
     pix_fmt = stream.get('pix_fmt')
@@ -530,7 +660,7 @@ def build_encoder_args(
         args += ['-profile:v', _HEVC_PROFILE[profile]]
 
     level = _level_str(stream.get('level'))
-    if level and ('264' in enc_lower or '265' in enc_lower or 'hevc' in enc_lower):
+    if level and ('264' in enc_lower or '265' in enc_lower or 'hevc' in enc_lower) and not is_qsv:
         args += ['-level', level]
 
     args += _color_args(stream)
@@ -542,20 +672,24 @@ def build_encoder_args(
     elif stream.get('_fps'):
         args += ['-r', f"{stream['_fps']:.6f}", '-fps_mode', 'cfr']
 
-    # 固定 closed-GOP 与 IDR 间隔，提升拼接点兼容性
+    # 固定 GOP / 强制 closed-GOP IDR，提升拼接点兼容性
     if gop > 0:
-        if '265' in enc_lower or 'hevc' in enc_lower:
+        if is_x265:
             args += ['-x265-params', f'keyint={gop}:min-keyint={gop}:scenecut=0:open-gop=0']
-        elif '264' in enc_lower:
+        elif is_x264:
             args += [
                 '-g', str(gop), '-keyint_min', str(gop), '-sc_threshold', '0',
                 '-x264-params', f'keyint={gop}:min-keyint={gop}:scenecut=0:open-gop=0',
             ]
+        elif is_nvenc:
+            args += ['-g', str(gop), '-no-scenecut', '1']
+        elif is_qsv:
+            args += ['-g', str(gop)]
 
     if extra_tokens:
-        if '265' in enc_lower or 'hevc' in enc_lower:
+        if is_x265:
             args = _merge_codec_params(args, '-x265-params', extra_tokens)
-        elif '264' in enc_lower:
+        elif is_x264:
             args = _merge_codec_params(args, '-x264-params', extra_tokens)
         else:
             args += extra_tokens
@@ -748,33 +882,19 @@ def _write_avs_text(output_path: str, content: str) -> None:
         f.write(content)
 
 
-def generate_avs_script(
+def build_avs_script_content(
     raw_video: str,
     subtitle_file: str,
-    output_path: str,
     stream_info: dict[str, Any] | None = None,
     vsfiltermod_path: str | None = None,
     lsmash_path: str | None = None,
     trim_start_frame: int | None = None,
     trim_frame_count: int | None = None,
     temp_workdir: str | None = None,
-) -> str:
+    cachefile: str | None = None,
+) -> tuple[str, dict[str, Any]]:
     """
-    自动生成 AviSynth+ 脚本：显式加载 LSMASHSource + VSFilterMod 并通过 TextSubMod 渲染字幕。
-
-    Args:
-        raw_video: 无字幕源视频路径。
-        subtitle_file: ASS/SSA/SRT/IDX/SUB 字幕文件路径。
-        output_path: 生成的 .avs 脚本路径。
-        stream_info: 原片视频流信息字典（用于写入注释与精确 CFR 帧率对齐）。
-        vsfiltermod_path: 可选，手动指定 VSFilterMod.dll 路径。
-        lsmash_path: 可选，手动指定 LSMASHSource.dll 路径。
-        trim_start_frame: 可选，AVS 内部 Trim 起始帧号（置于 TextSubMod 之后实现按需随机寻址）。
-        trim_frame_count: 可选，AVS 内部 Trim 帧数（负数写法避免 Trim(0, 0) 全片语义陷阱）。
-        temp_workdir: 可选，临时目录，用于在路径含非 ASCII 字符时中转字幕或插件 DLL。
-
-    Returns:
-        生成的 AVS 脚本文件路径。
+    构造自动 AVS 脚本内容并返回 (avs_text, meta)，便于执行写入或 GUI 预览导出。
     """
     raw_video = os.path.abspath(raw_video)
     subtitle_for_avs = _prepare_ascii_subtitle(subtitle_file, temp_workdir=temp_workdir)
@@ -823,14 +943,14 @@ def generate_avs_script(
     lines.append('')
 
     lines.append('# 加载源视频（LSMASHSource 会自动生成或复用 .lwi 索引）')
+    src_args = [_avs_quote(raw_video)]
+    if cachefile:
+        src_args.append(f'cachefile={_avs_quote(cachefile)}')
     fps_frac = stream_info.get('_fps_frac') if stream_info else None
     if fps_frac is not None:
-        lines.append(
-            f'video = LWLibavVideoSource({_avs_quote(raw_video)}, '
-            f'fpsnum={fps_frac.numerator}, fpsden={fps_frac.denominator})'
-        )
-    else:
-        lines.append(f'video = LWLibavVideoSource({_avs_quote(raw_video)})')
+        src_args.append(f'fpsnum={fps_frac.numerator}')
+        src_args.append(f'fpsden={fps_frac.denominator}')
+    lines.append(f'video = LWLibavVideoSource({", ".join(src_args)})')
     lines.append('')
 
     sub_ext = os.path.splitext(subtitle_for_avs)[1].lower()
@@ -847,18 +967,57 @@ def generate_avs_script(
 
     lines += ['', 'return video', '']
 
-    _write_avs_text(output_path, '\n'.join(lines))
+    meta = {
+        'vsf_dll': vsf_dll,
+        'lsmash_dll': lsmash_dll,
+        'subtitle_for_avs': subtitle_for_avs,
+    }
+    return '\n'.join(lines), meta
 
-    print(f'已生成 AVS 脚本: {output_path}')
-    print(f'  - VSFilterMod: {vsf_dll}')
-    if lsmash_dll:
-        print(f'  - LSMASHSource: {lsmash_dll}')
-    if subtitle_for_avs != os.path.abspath(subtitle_file):
-        print(f'  - 字幕路径含非 ASCII 字符，已自动转接为: {subtitle_for_avs}')
+
+def generate_avs_script(
+    raw_video: str,
+    subtitle_file: str,
+    output_path: str,
+    stream_info: dict[str, Any] | None = None,
+    vsfiltermod_path: str | None = None,
+    lsmash_path: str | None = None,
+    trim_start_frame: int | None = None,
+    trim_frame_count: int | None = None,
+    temp_workdir: str | None = None,
+    cachefile: str | None = None,
+    verbose: bool = True,
+) -> str:
+    """自动生成 AviSynth+ 脚本并写入磁盘。"""
+    content, meta = build_avs_script_content(
+        raw_video=raw_video,
+        subtitle_file=subtitle_file,
+        stream_info=stream_info,
+        vsfiltermod_path=vsfiltermod_path,
+        lsmash_path=lsmash_path,
+        trim_start_frame=trim_start_frame,
+        trim_frame_count=trim_frame_count,
+        temp_workdir=temp_workdir,
+        cachefile=cachefile,
+    )
+    _write_avs_text(output_path, content)
+
+    if verbose:
+        print(f'已生成 AVS 脚本: {output_path}')
+        print(f"  - VSFilterMod: {meta['vsf_dll']}")
+        if meta['lsmash_dll']:
+            print(f"  - LSMASHSource: {meta['lsmash_dll']}")
+        if meta['subtitle_for_avs'] != os.path.abspath(subtitle_file):
+            print(f"  - 字幕路径含非 ASCII 字符，已自动转接为: {meta['subtitle_for_avs']}")
     return output_path
 
 
-# ==================== FFmpeg 执行与分段替换主流程 ====================
+# ==================== FFmpeg 执行与多区段替换主流程 ====================
+
+
+def _emit_progress(cb: ProgressCallback | None, percent: float, stage: str, detail: str = '') -> None:
+    if cb is not None:
+        cb(max(0.0, min(100.0, percent)), stage, detail)
 
 
 def run_ffmpeg(
@@ -866,8 +1025,12 @@ def run_ffmpeg(
     description: str = '',
     cancel_event: Any = None,
     process_callback: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    progress_callback: ProgressCallback | None = None,
+    progress_range: tuple[float, float] | None = None,
+    expected_frames: int = 0,
+    stage_label: str = '',
 ) -> None:
-    """执行 ffmpeg 命令，实时输出日志（UTF-8 解码），支持绿色内置版与外部取消。"""
+    """执行 ffmpeg 命令，实时输出日志与帧级进度，支持绿色内置版与外部取消。"""
     if cancel_event and cancel_event.is_set():
         raise PatchCancelledError('任务已取消')
 
@@ -879,6 +1042,11 @@ def run_ffmpeg(
         if '-hide_banner' not in cmd[1:3]:
             cmd.insert(1, '-hide_banner')
     print(' '.join(cmd))
+
+    p_start, p_end = progress_range if progress_range else (0.0, 0.0)
+    stage = stage_label or description or '正在处理'
+    if progress_range:
+        _emit_progress(progress_callback, p_start, stage, '启动中...')
 
     process = subprocess.Popen(
         cmd,
@@ -904,8 +1072,28 @@ def run_ffmpeg(
                 except subprocess.TimeoutExpired:
                     process.kill()
                 raise PatchCancelledError('任务已取消')
-            if line:
-                print(line.rstrip('\n\r'))
+            if not line:
+                continue
+            clean = line.rstrip('\n\r')
+            if clean:
+                print(clean)
+
+            if progress_callback and progress_range:
+                m_lwi = _RE_LWI_PERCENT.search(clean)
+                if m_lwi:
+                    idx_pct = int(m_lwi.group(1))
+                    _emit_progress(progress_callback, p_start, stage, f'生成源片索引 {idx_pct}%')
+                    continue
+
+                if expected_frames > 0:
+                    m_frame = _RE_FFMPEG_FRAME.search(clean)
+                    if m_frame:
+                        cur = min(expected_frames, int(m_frame.group(1)))
+                        ratio = cur / max(1, expected_frames)
+                        pct = p_start + (p_end - p_start) * ratio
+                        m_spd = _RE_FFMPEG_SPEED.search(clean)
+                        spd = f' · {m_spd.group(1)}' if m_spd else ''
+                        _emit_progress(progress_callback, pct, stage, f'{cur}/{expected_frames} 帧{spd}')
         process.wait()
     finally:
         if process.stdout:
@@ -917,6 +1105,8 @@ def run_ffmpeg(
         raise PatchCancelledError('任务已取消')
     if process.returncode != 0:
         raise subprocess.CalledProcessError(process.returncode, cmd)
+    if progress_range:
+        _emit_progress(progress_callback, p_end, stage, '已完成')
     print('完成。')
 
 
@@ -943,12 +1133,12 @@ def _escape_subtitles_filter_path(path: str) -> str:
     return escaped
 
 
-def _build_part2_cmd(
+def _build_encode_cmd(
     replace_src: str,
     stream: dict[str, Any],
     seek_start: float,
     seek_end: float,
-    part2_frames: int,
+    frame_count: int,
     use_avs: bool,
     avs_pretrimmed: bool,
     subtitle_file: str | None,
@@ -957,7 +1147,7 @@ def _build_part2_cmd(
     output_format: str = 'mpegts',
 ) -> list[str]:
     """
-    构造 Part2 重压命令：
+    构造单个重压段的 ffmpeg 命令：
     - auto_avs（avs_pretrimmed=True）：已在 AVS 内部 Trim，直接显式 `-f avisynth` 编码；
     - 手动 AVS：利用输入端 `-ss` 配合 `-f avisynth` 快速定位；
     - RAW+字幕（ffmpeg libass）：提前 2 秒 `-copyts -ss` 粗定位后再精确 `trim` 并归零 PTS。
@@ -996,17 +1186,27 @@ def _build_part2_cmd(
             cmd += ['-copyts', '-ss', f'{pre_seek:.6f}']
         cmd += ['-i', replace_src, '-an', '-vf', ','.join(vf_parts)]
 
-    cmd += ['-c:v'] + enc_args + ['-frames:v', str(part2_frames)]
+    cmd += ['-c:v'] + enc_args + ['-frames:v', str(frame_count)]
     if output_format:
         cmd += ['-f', output_format]
     cmd.append(output_path)
     return cmd
 
 
-def patch_video(
+def _resolve_lwi_cachefile(raw_video: str, tmp: str) -> str | None:
+    """
+    若源视频所在目录不可写（例如只读盘），将 .lwi 索引放到临时目录，
+    否则返回 None 让 LSMASHSource 复用源视频旁的 .lwi 索引（多次 Rev 无需重建）。
+    """
+    raw_dir = os.path.dirname(os.path.abspath(raw_video))
+    if raw_dir and os.access(raw_dir, os.W_OK):
+        return None
+    return os.path.join(tmp, 'source.lwi')
+
+
+def patch_video_multi(
     input_video: str,
-    start_str: str | float,
-    end_str: str | float,
+    intervals: list[tuple[str | float, str | float]],
     avs_script: str,
     output_video: str,
     encoder: str | None = None,
@@ -1022,34 +1222,18 @@ def patch_video(
     lsmash_path: str | None = None,
     cancel_event: Any = None,
     process_callback: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> None:
     """
-    核心区段替换入口：仅重压对齐到关键帧的目标区间，其余视频段无损 copy，原音频整条复用。
-
-    Args:
-        input_video: 待局部替换的原已压制视频路径。
-        start_str: 替换起始时间（秒或 hh:mm:ss.ms）。
-        end_str: 替换结束时间（秒或 hh:mm:ss.ms）。
-        avs_script: 手动 AVS 模式的 .avs 脚本路径（auto_avs 或 --no-avs 模式可为空）。
-        output_video: 输出文件路径（推荐 .mkv）。
-        encoder: 可选编码器名（None 表示按原片编码自动选择）。
-        preset: 编码预设（默认 fast）。
-        crf: 可选 CRF 值（None 表示跟随原片码率）。
-        extra_enc_params: 额外编码器参数字符串。
-        use_avs: True 使用 AviSynth 模式，False 使用 ffmpeg libass 模式。
-        raw_video: 无字幕源片路径（auto_avs 或 use_avs=False 时必选）。
-        subtitle_file: 字幕文件路径（auto_avs 或 use_avs=False 时必选）。
-        gop: 固定 GOP 帧数（0 表示自动检测原片 GOP）。
-        auto_avs: True 时自动生成显式加载 LSMASHSource + VSFilterMod 的临时 AVS 脚本。
-        vsfiltermod_path: 可选，手动指定 VSFilterMod.dll 路径。
-        lsmash_path: 可选，手动指定 LSMASHSource.dll 路径。
-        cancel_event: 可选 threading.Event，用于中途取消任务。
-        process_callback: 可选回调，用于向调用方暴露当前运行的 ffmpeg 子进程句柄。
+    多区段替换核心入口：支持一次替换一个或多个时间区间，自动合并重叠关键帧区间，
+    单次扫描、按序切分/重压，最终一步拼接并复用整条原音频。
     """
     check_ffmpeg()
 
     if not input_video or not os.path.isfile(input_video):
         raise FileNotFoundError(f'输入视频不存在：{input_video}')
+    if not intervals:
+        raise ValueError('至少需要指定一个替换区间')
 
     if auto_avs:
         if not raw_video or not os.path.isfile(raw_video):
@@ -1074,20 +1258,32 @@ def patch_video(
     if out_dir and not os.path.exists(out_dir):
         os.makedirs(out_dir, exist_ok=True)
 
+    _emit_progress(progress_callback, 2.0, '分析视频', '读取视频流参数...')
     print('分析视频...')
     stream, duration = probe_video(input_video)
     has_audio = stream.get('_audio_count', 0) > 0
     fps = stream['_fps']
 
-    start = parse_time(start_str)
-    end = parse_time(end_str)
-    if start < 0 or end > duration + 0.05 or start >= end:
-        raise ValueError(f'时间区间无效 ({start:.3f}s - {end:.3f}s，视频总长 {duration:.3f}s)')
-    end = min(end, duration)
+    # 检查 RAW 与原片分辨率/帧率一致性
+    if (auto_avs or not use_avs) and raw_video:
+        for warn in check_raw_compatibility(stream, raw_video):
+            print(warn)
+
+    # 解析并校验全部替换区间
+    parsed_intervals: list[tuple[float, float]] = []
+    for idx, (s_raw, e_raw) in enumerate(intervals, start=1):
+        start = parse_time(s_raw)
+        end = parse_time(e_raw)
+        if start < 0 or end > duration + 0.05 or start >= end:
+            raise ValueError(
+                f'第 {idx} 个时间区间无效 ({start:.3f}s - {end:.3f}s，视频总长 {duration:.3f}s)'
+            )
+        parsed_intervals.append((start, min(end, duration)))
 
     if cancel_event and cancel_event.is_set():
         raise PatchCancelledError('任务已取消')
 
+    _emit_progress(progress_callback, 5.0, '扫描关键帧', '读取容器帧索引...')
     print('扫描关键帧与帧索引...')
     all_pts, kf_times = probe_video_packets(input_video)
     if not kf_times:
@@ -1103,59 +1299,37 @@ def patch_video(
     else:
         print(f'使用指定 GOP: {gop} 帧')
 
-    seek_start, seek_end = find_keyframe_bounds(kf_times, start, end, duration)
-    part1_frames, part2_frames, part3_frames, total_frames = _compute_segment_frames(
-        all_pts, seek_start, seek_end, duration, fps
-    )
+    segments, total_frames, merged_bounds = plan_segments(parsed_intervals, kf_times, all_pts, duration, fps)
+    encode_count = sum(1 for s in segments if s['kind'] == 'encode')
     print(
-        f'修正区间：{seek_start:.3f}s → {seek_end:.3f}s'
-        f'（帧率 {stream["_fps_str"]} ≈ {fps:.3f}fps，总帧数 {total_frames}：'
-        f'Part1={part1_frames}, Part2={part2_frames}, Part3={part3_frames}）'
+        f'规划完成：共 {len(segments)} 段（其中重压 {encode_count} 段，合并后共 {len(merged_bounds)} 处区间），'
+        f'帧率 {stream["_fps_str"]} ≈ {fps:.3f}fps，总帧数 {total_frames}'
     )
+    for i, seg in enumerate(segments, start=1):
+        tag = '重压' if seg['kind'] == 'encode' else '无损copy'
+        print(
+            f'  [{i}/{len(segments)}] {tag}: '
+            f'{format_timestamp(seg["start_time"])} → {format_timestamp(seg["end_time"])} '
+            f'(第 {seg["start_frame"]} 帧起, {seg["frame_count"]} 帧)'
+        )
 
     enc_args = build_encoder_args(stream, encoder, preset, crf, extra_enc_params, gop)
     target_encoder = enc_args[0]
 
-    with temp_dir() as tmp:
-        avs_pretrimmed = False
-        if auto_avs:
-            assert raw_video and subtitle_file
-            avs_path = os.path.join(tmp, 'auto_hardsub.avs')
-            print('\n自动生成 AVS 脚本模式')
-            print(f'  - 源视频: {raw_video}')
-            print(f'  - 字幕: {subtitle_file}')
-            generate_avs_script(
-                raw_video,
-                subtitle_file,
-                avs_path,
-                stream_info=stream,
-                vsfiltermod_path=vsfiltermod_path,
-                lsmash_path=lsmash_path,
-                trim_start_frame=part1_frames,
-                trim_frame_count=part2_frames,
-                temp_workdir=tmp,
-            )
-            replace_src = avs_path
-            use_avs = True
-            avs_pretrimmed = True
-        elif use_avs:
-            replace_src = avs_script
-        else:
-            assert raw_video
-            replace_src = raw_video
+    _emit_progress(progress_callback, 8.0, '准备分段处理', f'共 {len(segments)} 段')
 
-        _patch_fast(
+    with temp_dir() as tmp:
+        _execute_segment_plan(
             input_video=input_video,
-            replace_src=replace_src,
+            segments=segments,
             stream=stream,
-            seek_start=seek_start,
-            seek_end=seek_end,
-            part1_frames=part1_frames,
-            part2_frames=part2_frames,
-            part3_frames=part3_frames,
             use_avs=use_avs,
-            avs_pretrimmed=avs_pretrimmed,
+            auto_avs=auto_avs,
+            avs_script=avs_script,
+            raw_video=raw_video,
             subtitle_file=subtitle_file,
+            vsfiltermod_path=vsfiltermod_path,
+            lsmash_path=lsmash_path,
             enc_args=enc_args,
             target_encoder=target_encoder,
             has_audio=has_audio,
@@ -1163,23 +1337,68 @@ def patch_video(
             tmp=tmp,
             cancel_event=cancel_event,
             process_callback=process_callback,
+            progress_callback=progress_callback,
         )
 
+    _emit_progress(progress_callback, 100.0, '全部完成', os.path.basename(output_video))
     print(f'✅ 全部处理完毕 → {output_video}')
 
 
-def _patch_fast(
+def patch_video(
     input_video: str,
-    replace_src: str,
+    start_str: str | float,
+    end_str: str | float,
+    avs_script: str,
+    output_video: str,
+    encoder: str | None = None,
+    preset: str = 'fast',
+    crf: str | float | None = None,
+    extra_enc_params: str = '',
+    use_avs: bool = True,
+    raw_video: str | None = None,
+    subtitle_file: str | None = None,
+    gop: int = 0,
+    auto_avs: bool = False,
+    vsfiltermod_path: str | None = None,
+    lsmash_path: str | None = None,
+    cancel_event: Any = None,
+    process_callback: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    progress_callback: ProgressCallback | None = None,
+) -> None:
+    """单区段替换入口（兼容旧接口，内部委托给 patch_video_multi）。"""
+    patch_video_multi(
+        input_video=input_video,
+        intervals=[(start_str, end_str)],
+        avs_script=avs_script,
+        output_video=output_video,
+        encoder=encoder,
+        preset=preset,
+        crf=crf,
+        extra_enc_params=extra_enc_params,
+        use_avs=use_avs,
+        raw_video=raw_video,
+        subtitle_file=subtitle_file,
+        gop=gop,
+        auto_avs=auto_avs,
+        vsfiltermod_path=vsfiltermod_path,
+        lsmash_path=lsmash_path,
+        cancel_event=cancel_event,
+        process_callback=process_callback,
+        progress_callback=progress_callback,
+    )
+
+
+def _execute_segment_plan(
+    input_video: str,
+    segments: list[dict[str, Any]],
     stream: dict[str, Any],
-    seek_start: float,
-    seek_end: float,
-    part1_frames: int,
-    part2_frames: int,
-    part3_frames: int,
     use_avs: bool,
-    avs_pretrimmed: bool,
+    auto_avs: bool,
+    avs_script: str,
+    raw_video: str | None,
     subtitle_file: str | None,
+    vsfiltermod_path: str | None,
+    lsmash_path: str | None,
     enc_args: list[str],
     target_encoder: str,
     has_audio: bool,
@@ -1187,98 +1406,163 @@ def _patch_fast(
     tmp: str,
     cancel_event: Any = None,
     process_callback: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> None:
-    """执行三段纯视频切分/重压、concat 拼接并与整条原音频一步封装。"""
-    segments: list[str] = []
+    """按分段计划依次切分/重压，并最终一次 concat + 原音频封装。"""
+    # 为进度条分配每段权重：重压段权重更高（8x），copy 段权重较低（1x）
+    weights = [max(1, seg['frame_count']) * (8 if seg['kind'] == 'encode' else 1) for seg in segments]
+    total_weight = max(1, sum(weights))
+    prog_cursor = 8.0
+    prog_span = 84.0  # 8% -> 92%
 
-    # 全片替换快捷路径：跳过 concat 拼接，直接重压后与原音频封装
-    if part1_frames == 0 and part3_frames == 0:
-        print('提示：替换区间覆盖全片，直接重压视频并与原音频封装。')
-        full_v = os.path.join(tmp, 'full_video.ts')
-        cmd_full = _build_part2_cmd(
-            replace_src, stream, seek_start, seek_end, part2_frames,
-            use_avs, avs_pretrimmed, subtitle_file, enc_args, full_v, output_format='mpegts',
-        )
-        run_ffmpeg(
-            cmd_full,
-            f'全片重压视频 ({part2_frames} 帧)',
-            cancel_event=cancel_event,
-            process_callback=process_callback,
-        )
-        run_ffmpeg(
-            ['ffmpeg', '-y', '-i', full_v, '-i', input_video, '-map', '0:v:0']
+    cachefile = _resolve_lwi_cachefile(raw_video, tmp) if (auto_avs and raw_video) else None
+    seg_files: list[str] = []
+    first_auto_avs = True
+
+    for idx, (seg, weight) in enumerate(zip(segments, weights), start=1):
+        seg_p_start = prog_cursor
+        seg_p_end = prog_cursor + prog_span * (weight / total_weight)
+        prog_cursor = seg_p_end
+
+        seg_path = os.path.join(tmp, f'seg_{idx:03d}.ts')
+        t_start = seg['start_time']
+        t_end = seg['end_time']
+        f_start = seg['start_frame']
+        f_count = seg['frame_count']
+
+        if seg['kind'] == 'copy':
+            if f_start == 0:
+                cmd = [
+                    'ffmpeg', '-y', '-i', input_video,
+                    '-an', '-map', '0:v:0', '-c:v', 'copy',
+                    '-frames:v', str(f_count),
+                    '-f', 'mpegts', seg_path,
+                ]
+            elif seg['is_tail']:
+                cmd = [
+                    'ffmpeg', '-y',
+                    '-ss', f'{t_start:.6f}', '-i', input_video,
+                    '-an', '-map', '0:v:0', '-c:v', 'copy',
+                    '-f', 'mpegts', seg_path,
+                ]
+            else:
+                cmd = [
+                    'ffmpeg', '-y',
+                    '-ss', f'{t_start:.6f}', '-i', input_video,
+                    '-an', '-map', '0:v:0', '-c:v', 'copy',
+                    '-frames:v', str(f_count),
+                    '-f', 'mpegts', seg_path,
+                ]
+            label = f'分段 {idx}/{len(segments)} · 无损复制'
+            desc = f'分段 {idx}/{len(segments)} 无损复制 ({t_start:.3f}s - {t_end:.3f}s, {f_count} 帧)'
+            run_ffmpeg(
+                cmd,
+                desc,
+                cancel_event=cancel_event,
+                process_callback=process_callback,
+                progress_callback=progress_callback,
+                progress_range=(seg_p_start, seg_p_end),
+                expected_frames=f_count,
+                stage_label=label,
+            )
+        else:
+            avs_pretrimmed = False
+            eff_use_avs = use_avs
+            if auto_avs:
+                assert raw_video and subtitle_file
+                avs_path = os.path.join(tmp, f'auto_hardsub_{idx:03d}.avs')
+                if first_auto_avs:
+                    print('\n自动生成 AVS 脚本模式')
+                    print(f'  - 源视频: {raw_video}')
+                    print(f'  - 字幕: {subtitle_file}')
+                generate_avs_script(
+                    raw_video,
+                    subtitle_file,
+                    avs_path,
+                    stream_info=stream,
+                    vsfiltermod_path=vsfiltermod_path,
+                    lsmash_path=lsmash_path,
+                    trim_start_frame=f_start,
+                    trim_frame_count=f_count,
+                    temp_workdir=tmp,
+                    cachefile=cachefile,
+                    verbose=first_auto_avs,
+                )
+                first_auto_avs = False
+                replace_src = avs_path
+                eff_use_avs = True
+                avs_pretrimmed = True
+            elif use_avs:
+                replace_src = avs_script
+            else:
+                assert raw_video
+                replace_src = raw_video
+
+            cmd = _build_encode_cmd(
+                replace_src=replace_src,
+                stream=stream,
+                seek_start=t_start,
+                seek_end=t_end,
+                frame_count=f_count,
+                use_avs=eff_use_avs,
+                avs_pretrimmed=avs_pretrimmed,
+                subtitle_file=subtitle_file,
+                enc_args=enc_args,
+                output_path=seg_path,
+                output_format='mpegts',
+            )
+            label = f'分段 {idx}/{len(segments)} · 重压渲染'
+            desc = f'分段 {idx}/{len(segments)} 重压视频 ({t_start:.3f}s - {t_end:.3f}s, {f_count} 帧)'
+            run_ffmpeg(
+                cmd,
+                desc,
+                cancel_event=cancel_event,
+                process_callback=process_callback,
+                progress_callback=progress_callback,
+                progress_range=(seg_p_start, seg_p_end),
+                expected_frames=f_count,
+                stage_label=label,
+            )
+
+        seg_files.append(seg_path)
+
+    # 封装输出：单段直接与原音频封装，多段先 concat 再与原音频一步封装
+    if len(seg_files) == 1:
+        mux_cmd = (
+            ['ffmpeg', '-y', '-i', seg_files[0], '-i', input_video, '-map', '0:v:0']
             + (['-map', '1:a?'] if has_audio else [])
             + ['-c', 'copy']
             + _movflags(output_video)
-            + [output_video],
-            '封装整条原音频',
-            cancel_event=cancel_event,
-            process_callback=process_callback,
+            + [output_video]
         )
-        return
-
-    if part1_frames > 0:
-        part1 = os.path.join(tmp, 'part1.ts')
-        run_ffmpeg(
-            [
-                'ffmpeg', '-y', '-i', input_video,
-                '-an', '-map', '0:v:0', '-c:v', 'copy',
-                '-frames:v', str(part1_frames),
-                '-f', 'mpegts', part1,
-            ],
-            f'Part1 视频 (0 - {seek_start:.3f}s, {part1_frames} 帧)',
-            cancel_event=cancel_event,
-            process_callback=process_callback,
-        )
-        segments.append(part1)
-
-    part2 = os.path.join(tmp, 'part2.ts')
-    cmd_p2 = _build_part2_cmd(
-        replace_src, stream, seek_start, seek_end, part2_frames,
-        use_avs, avs_pretrimmed, subtitle_file, enc_args, part2, output_format='mpegts',
-    )
-    run_ffmpeg(
-        cmd_p2,
-        f'Part2 重压视频 ({seek_start:.3f}s - {seek_end:.3f}s, {part2_frames} 帧)',
-        cancel_event=cancel_event,
-        process_callback=process_callback,
-    )
-    segments.append(part2)
-
-    if part3_frames > 0:
-        part3 = os.path.join(tmp, 'part3.ts')
-        run_ffmpeg(
+        mux_desc = '封装整条原音频'
+    else:
+        concat_list = os.path.join(tmp, 'list.txt')
+        with open(concat_list, 'w', encoding='utf-8') as f:
+            for seg_file in seg_files:
+                f.write(f"file '{_escape_concat_path(seg_file)}'\n")
+        mux_cmd = (
             [
                 'ffmpeg', '-y',
-                '-ss', f'{seek_end:.6f}', '-i', input_video,
-                '-an', '-map', '0:v:0', '-c:v', 'copy',
-                '-f', 'mpegts', part3,
-            ],
-            f'Part3 视频 ({seek_end:.3f}s - 结尾, 约 {part3_frames} 帧)',
-            cancel_event=cancel_event,
-            process_callback=process_callback,
+                '-f', 'concat', '-safe', '0', '-i', concat_list,
+                '-i', input_video,
+                '-map', '0:v:0',
+            ]
+            + (['-map', '1:a?'] if has_audio else [])
+            + ['-c', 'copy']
+            + _movflags(output_video)
+            + [output_video]
         )
-        segments.append(part3)
-
-    concat_list = os.path.join(tmp, 'list.txt')
-    with open(concat_list, 'w', encoding='utf-8') as f:
-        for seg in segments:
-            f.write(f"file '{_escape_concat_path(seg)}'\n")
+        mux_desc = '拼接视频 + 封装整条原音频（一步完成）'
 
     run_ffmpeg(
-        [
-            'ffmpeg', '-y',
-            '-f', 'concat', '-safe', '0', '-i', concat_list,
-            '-i', input_video,
-            '-map', '0:v:0',
-        ]
-        + (['-map', '1:a?'] if has_audio else [])
-        + ['-c', 'copy']
-        + _movflags(output_video)
-        + [output_video],
-        '拼接视频 + 封装整条原音频（一步完成）',
+        mux_cmd,
+        mux_desc,
         cancel_event=cancel_event,
         process_callback=process_callback,
+        progress_callback=progress_callback,
+        progress_range=(92.0, 99.0),
+        stage_label='拼接与封装音频',
     )
 
     src_codec = (stream.get('codec_name') or '').lower()
@@ -1295,7 +1579,7 @@ def _patch_fast(
 
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description='视频区段替换工具（音频不拆分，接缝无延迟）',
+        description='视频区段替换工具（支持多区段一次处理，音频不拆分，接缝无延迟）',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='''
 使用示例:
@@ -1303,25 +1587,36 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 1. 自动生成 AVS 模式（推荐，自动加载 VSFilterMod）:
    python hardsub_patch_avs.py input.mp4 10.5 20.3 output.mkv --auto-avs --raw-video raw.mp4 --subtitle sub.ass
 
-2. 使用现有 AVS 脚本:
+2. 一次替换多个区段（可多次追加 --range）:
+   python hardsub_patch_avs.py input.mp4 10.5 20.3 output.mkv --range 01:12.0 01:18.5 --auto-avs --raw-video raw.mp4 --subtitle sub.ass
+
+3. 使用现有 AVS 脚本:
    python hardsub_patch_avs.py input.mp4 10.5 20.3 script.avs output.mkv
 
-3. 使用 RAW+字幕模式（ffmpeg libass 渲染）:
+4. 使用 RAW+字幕模式（ffmpeg libass 渲染）:
    python hardsub_patch_avs.py input.mp4 10.5 20.3 output.mkv --no-avs --raw-video raw.mp4 --subtitle sub.ass
         ''',
     )
     parser.add_argument('input', help='被替换的原视频文件')
-    parser.add_argument('start', help='替换区间起始时间（秒 或 hh:mm:ss.ms）')
-    parser.add_argument('end', help='替换区间结束时间（秒 或 hh:mm:ss.ms）')
+    parser.add_argument('start', help='首个替换区间起始时间（秒 或 hh:mm:ss.ms）')
+    parser.add_argument('end', help='首个替换区间结束时间（秒 或 hh:mm:ss.ms）')
     parser.add_argument(
         'rest',
         nargs='+',
         metavar='[avs] output',
         help='手动 AVS 模式传 <avs> <output>；--auto-avs 或 --no-avs 模式直接传 <output>',
     )
-    parser.add_argument('--encoder', default=None, help='视频编码器（不指定则自动匹配原片）')
+    parser.add_argument(
+        '--range',
+        action='append',
+        nargs=2,
+        metavar=('START', 'END'),
+        default=[],
+        help='追加额外替换区间（可重复使用多次，自动合并重叠关键帧区间）',
+    )
+    parser.add_argument('--encoder', default=None, help='视频编码器（如 libx264/libx265/h264_nvenc/hevc_nvenc）')
     parser.add_argument('--preset', default='fast', help='编码预设（默认 fast）')
-    parser.add_argument('--crf', default=None, help='CRF 值（若不指定将尝试从输入视频获取码率）')
+    parser.add_argument('--crf', default=None, help='质量值（x264/x265 为 CRF，NVENC 自动映射为 CQ）')
     parser.add_argument('--extra', default='', help='额外编码参数')
     parser.add_argument('--gop', type=int, default=0, help='固定 GOP 大小（帧数），0 为自动检测原片 GOP')
     parser.add_argument('--auto-avs', action='store_true', help='自动生成 AVS 脚本（显式加载 LSMASHSource + VSFilterMod）')
@@ -1357,11 +1652,14 @@ def main(argv: list[str] | None = None) -> None:
     elif not args.raw_video or not args.subtitle:
         parser.error('--no-avs 模式需要 --raw-video 和 --subtitle 参数')
 
+    intervals: list[tuple[str | float, str | float]] = [(args.start, args.end)]
+    for extra_start, extra_end in args.range:
+        intervals.append((extra_start, extra_end))
+
     try:
-        patch_video(
+        patch_video_multi(
             args.input,
-            args.start,
-            args.end,
+            intervals,
             avs_path,
             output_path,
             encoder=args.encoder,
