@@ -22,10 +22,16 @@ ffmpeg / VapourSynth 交互式压制脚本 (Python 版, 支持任务队列, 可�
 用法:  cd <视频所在目录> && python3 encode.py
        python3 encode.py <视频文件> [<字幕文件>]   # 预填源文件, 随后进入交互
        字幕传 - / none / 无字幕 表示不烧录字幕
+       encode --check [--renderer vsfm|libass] [字幕.ass ...]  # 默认检查当前目录，警告返回 1
+       VSFM 预检 PNG 使用 Pillow（未安装时回退到 FFmpeg），libass 仅提示不兼容标签
+       两种渲染器都使用 fc-list 核验系统字体，fc-scan 核验 ASS 内嵌字体
 """
 
 from fractions import Fraction
 import glob
+import base64
+import io
+import stat
 import json
 import os
 import re
@@ -258,7 +264,9 @@ if not hasattr(core, "vsfm"):
     else:
         vsfm_err = "未找到 vsfiltermod.so (可放到 ~/.local/lib/vapoursynth/ 或设置 VSFM_PLUGIN)"
 
-has_vsfm = hasattr(core, "vsfm")
+has_vsfm = hasattr(core, "vsfm") and hasattr(core.vsfm, "TextSubMod")
+if not has_vsfm and not vsfm_err:
+    vsfm_err = "缺少 vsfm.TextSubMod 接口"
 src_name = "ffmpeg"
 src_plugin = None
 for ns, paths in {SOURCE_PLUGIN_CANDIDATES!r}:
@@ -801,9 +809,242 @@ def _sub_supports_vsfm(subtitle):
     return bool(subtitle) and os.path.splitext(subtitle)[1].lower() in VSFM_SUB_EXTS
 
 
-_IMG_TAG_RE = re.compile(r"\\[1-4]img\(([^,)]+)")
+# VSFilterMod RTS.cpp: 1..4 wrap, 5..7 stretch/cover/contain.
+# \path and \clip take drawings, not paths to files.
+_OVERRIDE_RE = re.compile(r"\{([^{}]*)\}")
+_IMG_START = re.compile(r"\\(\d*img)(?![a-zA-Z])\s*", re.I)
+_VS_ONLY = re.compile(
+    r"\\(\d*img|imgscale|[1-4]v[ca]|[vmr]grad|glow[ca]?|iglow|extrude|path|"
+    r"arc|wave|cyl|persp|pin|mblur|bevel|echo|shadblur|bordblur|grain|erode|"
+    r"crt|reflect|glitch|rgb|ripple|fur|mesh|particles|tear|dissolve|assemble|"
+    r"i?matte|clipf|jitter|distort|mover|moves[34]|movevc|rnd[xyz]?|frs|"
+    r"posterize|hue|fill|flip|cfade|pixel|led|stripe|contour)(?![a-zA-Z])", re.I)
 _BARE_VC_RE = re.compile(r"\\[1-4]v[ca]&H", re.IGNORECASE)
-_FN_TAG_RE = re.compile(r"\\fn([^\\}]+)")
+_FN_TAG_RE = re.compile(r"\\fn([^\\})]+)")
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _active_blocks(lines):
+    """Only overrides in actual events. Aegisub metadata, comments and prose aren't effects."""
+    fields = 10
+    for no, line in enumerate(lines, 1):
+        key, sep, value = line.partition(":")
+        key = key.strip().lower()
+        if not sep:
+            continue
+        if key == "format" and value.rsplit(",", 1)[-1].strip().lower() == "text":
+            fields = value.count(",") + 1
+        if key == "dialogue":
+            parts = value.split(",", fields - 1)
+            if len(parts) == fields:
+                for block in _OVERRIDE_RE.finditer(parts[-1]):
+                    yield no, block[1]
+
+
+def _attachments(lines, section, marker):
+    """Yield the header line number, untrusted attachment name and encoded lines."""
+    active = False
+    entry = None
+    for no, raw in enumerate(lines, 1):
+        line = raw.strip()
+        key = line.lower()
+        if not line or key in ("[graphics]", "[events]", "[script info]", "[fonts]",
+                               "[v4 styles]", "[v4+ styles]", "[aegisub project garbage]"):
+            if entry:
+                yield entry
+                entry = None
+            if line:
+                active = key == section
+        elif active and key.startswith(marker):
+            if entry:
+                yield entry
+            entry = (no, line[len(marker):].strip(), [])
+        elif entry:
+            entry[2].append(line)
+    if entry:
+        yield entry
+
+
+def _embedded_images(lines):
+    return {name: data for _, name, data in _attachments(lines, "[graphics]", "filename:")}
+
+
+def _decode_attachment(lines):
+    data = "".join(lines).encode("ascii")
+    if not data or len(data) % 4 == 1 or min(data) < 33 or max(data) > 96:
+        raise ValueError("内嵌附件编码损坏")
+    alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    encoded = data.translate(bytes.maketrans(bytes(range(33, 97)), alphabet))
+    return base64.b64decode(encoded + b"=" * (-len(encoded) % 4), validate=True)
+
+
+def _check_png(stream):
+    """Check signature, CRC and actual pixel decoding, not the filename extension."""
+    if stream.read(8) != _PNG_MAGIC:
+        raise ValueError("不是有效 PNG（VSFilterMod 只支持 PNG）")
+    stream.seek(0)
+    try:
+        from PIL import Image
+    except ImportError:
+        # ffmpeg is already required by encode. Force a single PNG, never a playlist.
+        cp = subprocess.run(
+            ["ffmpeg", "-v", "error", "-xerror", "-err_detect", "crccheck+explode",
+             "-f", "png_pipe", "-i", "pipe:0", "-frames:v", "1", "-f", "null", "-"],
+            input=stream.read(), stderr=subprocess.PIPE, timeout=15)
+        if cp.returncode:
+            raise ValueError("FFmpeg 无法解码 PNG")
+        return "PNG"
+    with Image.open(stream, formats=["PNG"]) as img:
+        img.verify()
+    stream.seek(0)
+    with Image.open(stream, formats=["PNG"]) as img:
+        img.load()
+        if "transparency" in img.info or "A" in img.getbands():
+            if not img.convert("RGBA").getchannel("A").getbbox():
+                raise ValueError("PNG 完全透明")
+        return f"PNG {img.width}×{img.height}"
+
+
+def _check_image_ref(ref, directory, attachments):
+    """Return (level, detail). Embedded images precede CWD, then the ASS directory."""
+    if re.search(r"[\x00-\x1f\x7f]", ref):
+        return "warn", "路径含控制字符"
+    if ref in attachments:
+        try:
+            return "info", "内嵌 " + _check_png(io.BytesIO(_decode_attachment(attachments[ref])))
+        except Exception as exc:
+            return "warn", f"内嵌图片不可用: {exc}"
+    if re.match(r"^(?:[a-z]:|\\\\|//)", ref, re.I):
+        hint = ""
+        name = re.split(r"[\\/]", ref)[-1]
+        if name and os.path.isfile(os.path.join(directory, name)):
+            hint = f"；字幕目录已有 {name!r}，可改用该文件名"
+        return "warn", "Windows 盘符或网络路径在本机不可用，请改用相对路径或 Linux 绝对路径" + hint
+    if re.match(r"^[a-z][a-z0-9+.-]*://", ref, re.I):
+        return "warn", "不支持 URL，请使用本地 PNG"
+    if "\\" in ref:
+        return "warn", f"Linux 目录分隔符应使用 /，请检查 {ref.replace(chr(92), '/')!r}"
+    if ref.startswith(("~/", "$", "%")):
+        return "warn", "渲染器不展开 ~ 或环境变量，请使用实际路径"
+    if ref[0] in "\"'" and ref[-1] == ref[0]:
+        return "warn", "路径两端的引号会被当作文件名，请去掉引号"
+
+    paths = [ref] if os.path.isabs(ref) else list(dict.fromkeys(
+        os.path.join(base, ref) for base in (os.getcwd(), directory)))
+    failures = []
+    for i, path in enumerate(paths):
+        try:
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                raise ValueError("不是普通文件")
+            with open(path, "rb") as stream:
+                desc = _check_png(stream)
+        except FileNotFoundError:
+            failures.append(f"{path} 不存在")
+            continue
+        except Exception as exc:
+            failures.append(f"{path} 不可用: {exc}")
+            continue
+        summary = f"{path} ({desc})"
+        if len(paths) > 1 and i == 0:
+            if os.path.exists(paths[1]):
+                try:
+                    if os.path.samefile(path, paths[1]):
+                        return "info", summary
+                except OSError:
+                    pass
+                return "warn", f"工作目录中的 {summary} 会遮蔽字幕目录中的 {paths[1]}"
+            return "warn", f"仅在工作目录找到 {summary}，切换目录后可能失效"
+        return "info", summary
+    return "warn", "；".join(failures)
+
+
+def _line_warning(lines, no, reason):
+    # Preserve the text while preventing terminal control sequences in subtitles.
+    def safe(value):
+        return re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda m: repr(m[0])[1:-1], value)
+    return "warn", f"第 {no} 行 {safe(reason)}\n    {safe(lines[no-1])}"
+
+
+def _effect_checks(lines, directory, renderer):
+    refs = {}
+    problems = set()
+    vs_only = {}
+    fonts = {}
+
+    def report(reason, no):
+        problems.add((no, reason))
+
+    for no, block in _active_blocks(lines):
+        # Backslashes inside Windows image paths aren't override tags.
+        tags = re.sub(r"(\\\d*img)\s*\((?:[^()]|\([^()]*\))*\)", r"\1()", block, flags=re.I)
+        for fm in _FN_TAG_RE.finditer(tags):
+            font = fm[1].strip().lstrip("@")
+            if "/" in font or re.match(r"^[A-Za-z]:", font) or font.lower().endswith((".ttf", ".otf", ".ttc")):
+                report(r"\fn 要用字体名称，不能直接引用字体文件路径", no)
+            elif font:
+                fonts.setdefault(font, set()).add(no)
+        if renderer == "libass":
+            for match in _VS_ONLY.finditer(tags):
+                vs_only.setdefault(no, set()).add(match[1])
+            continue
+        # A drawing in \clip or \path has no resource dependency. A filename
+        # in such a tag is an error even if that file exists.
+        for fm in re.finditer(r"\\(i?clip|path|movevc)\s*\(([^()]*)\)", block):
+            if re.search(r"\.(png|jpe?g|webp|bmp|gif|svg)\s*['\"]?\s*$", fm[2], re.I):
+                report(f"\\{fm[1]} 不能读取图片文件，请使用绘图参数或数字坐标", no)
+        if _BARE_VC_RE.search(block):
+            report(r"四角色彩或透明度缺少括号，应写成 \3vc(&H...&,...)", no)
+        for m in _IMG_START.finditer(block):
+            tag = m[1]
+            if not re.fullmatch("[1-7]img", tag):
+                report(f"不支持的标签 \\{tag}，请用小写的 \\1img 至 \\7img", no)
+                continue
+            start = m.end()
+            if block[start:start+1] != "(":
+                report(f"\\{tag} 缺少路径括号", no)
+                continue
+            depth = 1
+            for end in range(start+1, len(block)):
+                if block[end] == "(":
+                    depth += 1
+                elif block[end] == ")":
+                    depth -= 1
+                    if not depth:
+                        break
+            if depth:
+                report(f"\\{tag} 括号未闭合", no)
+                continue
+            args = block[start+1:end].split(",")
+            ref = args[0].strip()
+            if not ref:
+                report(f"\\{tag} 图片路径为空", no)
+                continue
+            if len(args) not in (1, 3, 4) or any(not val.strip() for val in args):
+                report(f"\\{tag} 参数应为 文件[,x,y[,角度]]，文件名不能包含逗号", no)
+            prefix = block[:m.start()]
+            animation = prefix.rfind("\\t(")
+            if animation >= 0 and prefix.count("(", animation) > prefix.count(")", animation):
+                report(f"\\{tag} 位于 \\t 内，动画只能改变偏移，不能载入新图", no)
+            refs.setdefault(ref, {}).setdefault(no, set()).add(tag)
+
+    for no, names in vs_only.items():
+        tags = " ".join("\\" + t for t in sorted(names))
+        report(f"libass 不支持 VSFilterMod 特效 {tags}，请切换渲染器", no)
+    issues = [_line_warning(lines, no, msg) for no, msg in sorted(problems)]
+    attachments = _embedded_images(lines) if refs else {}
+    relative = set()
+    for ref, locations in refs.items():
+        level, desc = _check_image_ref(ref, directory, attachments)
+        if not os.path.isabs(ref) and ref not in attachments:
+            relative.update(locations)
+        for no, names in locations.items():
+            tags = ", ".join("\\" + t for t in sorted(names))
+            msg = f"{tags} {ref!r} → {desc}"
+            if level == "warn":
+                issues.append(_line_warning(lines, no, msg))
+            else:
+                issues.append((level, f"第 {no} 行 {msg}"))
+    return issues, fonts, relative
 
 
 def _decode_sub_bytes(raw):
@@ -822,122 +1063,137 @@ def _decode_sub_bytes(raw):
     try:
         return raw.decode("utf-8"), "info", "UTF-8 无 BOM (压制时将自动生成临时 BOM 副本)"
     except UnicodeDecodeError:
-        return raw.decode("utf-8", "replace"), "warn", "非 UTF-8 编码 (如 GBK/Shift-JIS), VSFilterMod 可能渲染乱码, 建议先转为 UTF-8"
+        return raw.decode("utf-8", "replace"), "warn", "非 UTF-8 编码 (如 GBK/Shift-JIS), 字幕可能渲染乱码, 建议先转为 UTF-8"
 
 
-def inspect_ass_subtitle(sub_path):
+def _font_names(tool, *args):
+    fmt = "%{family}|%{fullname}|%{postscriptname}\n"
+    cp = subprocess.run([tool, "-f", fmt, *args], capture_output=True,
+                        text=True, errors="replace", timeout=15, check=True)
+    names = {name.strip().casefold() for name in re.split(r"[,|\n]", cp.stdout)
+             if name.strip()}
+    if not names:
+        raise ValueError(f"{tool} 未返回字体名称")
+    return names
+
+
+def _font_checks(lines, fonts):
+    issues = []
+    in_styles = False
+    name_idx = 1
+    for no, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            in_styles = line.lower() in ("[v4+ styles]", "[v4 styles]")
+            name_idx = 1
+        elif in_styles and line.lower().startswith("format:"):
+            cols = [c.strip().lower() for c in line[7:].split(",")]
+            if "fontname" in cols:
+                name_idx = cols.index("fontname")
+        elif in_styles and line.lower().startswith("style:"):
+            parts = line[6:].split(",")
+            font = parts[name_idx].strip().lstrip("@") if len(parts) > name_idx else ""
+            if font:
+                fonts.setdefault(font, set()).add(no)
+            else:
+                issues.append(_line_warning(lines, no, "样式缺少字体名称"))
+
+    # [Fonts] can contain only some of the referenced faces. Ignore attachment
+    # filenames when matching, and never use them as temporary file paths.
+    available = set()
+    for no, _, data in _attachments(lines, "[fonts]", "fontname:"):
+        try:
+            decoded = _decode_attachment(data)
+            with tempfile.NamedTemporaryFile(suffix=".ttf") as tmp:
+                tmp.write(decoded)
+                tmp.flush()
+                available.update(_font_names("fc-scan", "--", tmp.name))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            reason = "fc-scan 无法识别字体文件" if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+            issues.append(_line_warning(lines, no, f"内嵌字体无法核验（{reason}）"))
+
+    if not fonts:
+        return issues
+    failure = None
+    try:
+        available.update(_font_names("fc-list"))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        failure = str(exc)
+    for font, locations in fonts.items():
+        if font.casefold() in available:
+            continue
+        msg = (f"无法核验系统字体 {font}（{failure}）" if failure
+               else f"可能缺少字体「{font}」，系统和有效内嵌字体中均未找到，渲染时可能回退")
+        for no in sorted(locations):
+            issues.append(_line_warning(lines, no, msg))
+    return issues
+
+
+def inspect_ass_subtitle(sub_path, renderer="vsfm"):
     """压制前静态预检 ASS/SSA 常见坑, 返回 [('warn'|'info', msg), ...]."""
     issues = []
     try:
         with open(sub_path, "rb") as f:
             raw = f.read()
     except OSError as e:
-        return [("warn", f"无法读取字幕文件: {e}")]
+        return [("warn", f"[文件] 无法读取字幕文件: {e}")]
 
     text, enc_level, enc_msg = _decode_sub_bytes(raw)
-    if enc_level:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if not re.search(r"(?im)^\s*dialogue\s*:", text):
+        issues.append(("warn", "[文件] 未找到 Dialogue 字幕行，请检查格式或编码"))
+    if enc_level is None and "\ufffd" in text:
+        try:
+            raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+        except UnicodeDecodeError:
+            enc_level, enc_msg = "warn", "字幕含无法按 BOM 声明的编码解码的字符"
+    if enc_level == "warn":
+        for no, line in enumerate(lines, 1):
+            if "\ufffd" in line:
+                issues.append(_line_warning(lines, no, enc_msg))
+    elif enc_level and renderer == "vsfm":
         issues.append((enc_level, enc_msg))
 
     sub_dir = os.path.dirname(os.path.abspath(sub_path))
+    effects, inline_fonts, relative = _effect_checks(lines, sub_dir, renderer)
+    issues.extend(effects)
+    if renderer == "vsfm" and enc_msg and "无 BOM" in enc_msg and relative and not os.access(sub_dir, os.W_OK):
+        for no in sorted(relative):
+            issues.append(_line_warning(lines, no, "字幕目录不可写，无 BOM 临时副本可能无法定位相对路径挂图"))
+    issues.extend(_font_checks(lines, inline_fonts))
 
-    # 1) 检查无 BOM 且字幕目录不可写 (此时临时 BOM 副本只能放 /tmp, 相对路径挂图会失效)
-    has_img_tag = bool(_IMG_TAG_RE.search(text))
-    if enc_msg and "无 BOM" in enc_msg and has_img_tag and not os.access(sub_dir, os.W_OK):
-        issues.append(("warn", "字幕目录不可写且缺少 BOM, 相对路径挂图(\\1img~\\4img)可能找不到"))
+    def source_order(issue):
+        match = re.match(r"第 (\d+) 行", issue[1])
+        return int(match[1]) if match else 0
 
-    # 2) 检查 \1img-\4img 引用的外部 PNG 是否存在 (找不到会被 VSFilterMod 填成纯色块)
-    missing_imgs = []
-    seen_imgs = set()
-    for m in _IMG_TAG_RE.finditer(text):
-        ref = m.group(1).strip().strip('"').strip("'")
-        if not ref or ref in seen_imgs:
-            continue
-        seen_imgs.add(ref)
-        cand = ref if os.path.isabs(ref) else os.path.join(sub_dir, ref)
-        if not os.path.isfile(cand):
-            missing_imgs.append(ref)
-    if missing_imgs:
-        preview = ", ".join(missing_imgs[:3]) + ("..." if len(missing_imgs) > 3 else "")
-        issues.append(("warn", f"缺失 {len(missing_imgs)} 张挂图 ({preview}), VSFilterMod 会渲染成纯色色块"))
+    return sorted(issues, key=source_order)
 
-    # 3) 检查不带括号的 \1vc-\4vc / \1va-\4va
-    if _BARE_VC_RE.search(text):
-        issues.append(("warn", "存在不带括号的 \\1vc~\\4vc 或 \\1va~\\4va 写法, VSFilterMod 会忽略, 需改为 \\3vc(&H...,&H...,&H...,&H...)"))
 
-    # 4) 检查样式与行内字体是否可被 fontconfig 匹配 (若无内嵌 [Fonts])
-    has_embedded_fonts = "[Fonts]" in text
-    if not has_embedded_fonts and shutil.which("fc-match"):
-        fonts = set()
-        in_styles = False
-        name_idx = 1
-        for raw_line in text.splitlines():
-            s = raw_line.strip()
-            if s.startswith("[") and s.endswith("]"):
-                in_styles = (s.lower() == "[v4+ styles]" or s.lower() == "[v4 styles]")
-                continue
-            if in_styles and s.lower().startswith("format:"):
-                cols = [c.strip().lower() for c in s[7:].split(",")]
-                if "fontname" in cols:
-                    name_idx = cols.index("fontname")
-            elif in_styles and s.lower().startswith("style:"):
-                parts = s[6:].split(",")
-                if len(parts) > name_idx:
-                    fn = parts[name_idx].strip().lstrip("@")
-                    if fn:
-                        fonts.add(fn)
-            elif s.lower().startswith("dialogue:"):
-                for fm in _FN_TAG_RE.finditer(s):
-                    fn = fm.group(1).strip().lstrip("@")
-                    if fn:
-                        fonts.add(fn)
+def _confirm_warnings(warns):
+    def header():
+        width, height = shutil.get_terminal_size()
+        limit = max(1, min(5, (height - 9) // 4))
+        rows = []
+        for msg in warns[:limit]:
+            for line in msg.splitlines():
+                preview = line if len(line) <= width - 6 else line[:max(1, width - 7)] + "…"
+                rows.append(f"{C_YEL}{preview}{C_RST}")
+        if len(warns) > limit:
+            rows.append(f"还有 {len(warns)-limit} 条警告")
+        return rows + ["完整警告与原文也可在 encode.log 或 encode --check 中查看"]
 
-        installed = set()
-        if shutil.which("fc-list"):
-            cp_all = subprocess.run(
-                ["fc-list", ":", "family", "fullname", "postscriptname"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            if cp_all.returncode == 0:
-                for ln in cp_all.stdout.splitlines():
-                    for seg in ln.split(":"):
-                        for x in seg.split(","):
-                            x = x.replace("\\-", "-").strip().lower()
-                            if x:
-                                installed.add(x)
-
-        fallback_file = ""
-        cp_fb = subprocess.run(
-            ["fc-match", "-f", "%{file}", "__vsfm_nonexistent_font__"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        if cp_fb.returncode == 0:
-            fallback_file = cp_fb.stdout.strip()
-
-        missing_fonts = []
-        for fn in sorted(fonts):
-            if fn.lower() in installed:
-                continue
-            cp = subprocess.run(
-                ["fc-match", "-f", "%{family}|%{fullname}|%{postscriptname}|%{file}", fn],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            if cp.returncode == 0:
-                parts = cp.stdout.split("|")
-                matched_file = parts[3].strip() if len(parts) > 3 else ""
-                names = set()
-                for seg in parts[:3]:
-                    for x in seg.split(","):
-                        x = x.strip().lower()
-                        if x:
-                            names.add(x)
-                if fn.lower() not in names and (not fallback_file or matched_file == fallback_file):
-                    fam = parts[0].strip() or "未知回退"
-                    missing_fonts.append(f"{fn} -> {fam}")
-        if missing_fonts:
-            preview = "; ".join(missing_fonts[:3]) + ("..." if len(missing_fonts) > 3 else "")
-            issues.append(("warn", f"系统可能缺少字体 (将回退): {preview}"))
-
-    return issues
+    options = ["← 返回上级", "忽略警告并继续", "查看全部警告和原文"]
+    while True:
+        choice = pick(f"字幕预检发现 {len(warns)} 条警告", options, header_fn=header)
+        if choice != 2:
+            return choice == 1
+        details = "\n\n".join(warns) + "\n"
+        try:
+            subprocess.run(["less", "-+F", "-X"], input=details, text=True, check=True)
+        except (OSError, subprocess.SubprocessError):
+            cls()
+            print(details)
+            input("按 Enter 返回")
 
 
 def make_task(video=None, subtitle=None):
@@ -946,6 +1202,7 @@ def make_task(video=None, subtitle=None):
     preset = video is not None
     mode = param = None
     renderer = "none"
+    warns = []
     vs_env = detect_vs_env()
 
     if preset:
@@ -1012,15 +1269,13 @@ def make_task(video=None, subtitle=None):
                 continue
             else:
                 renderer = mapping[i]
-                if renderer == "vsfm" and ext in (".ass", ".ssa"):
-                    issues = inspect_ass_subtitle(subtitle)
+                if ext in (".ass", ".ssa"):
+                    issues = inspect_ass_subtitle(subtitle, renderer)
                     warns = [msg for lvl, msg in issues if lvl == "warn"]
                     for lvl, msg in issues:
                         log(f"[字幕预检/{lvl}] {os.path.basename(subtitle)}: {msg}")
-                    if warns:
-                        hdr = lambda w=warns: [f"{C_YEL}⚠ {msg}{C_RST}" for msg in w]
-                        if pick("字幕预检发现潜在问题", ["← 返回上级", "忽略警告并继续"], header_fn=hdr) != 1:
-                            continue
+                    if warns and not _confirm_warnings(warns):
+                        continue
                 step = 2
         elif step == 2:   # 编码模式
             can_back_renderer = _sub_supports_vsfm(subtitle)
@@ -1088,7 +1343,8 @@ def make_task(video=None, subtitle=None):
     else:
         output = os.path.join(video_dir, f"{output_stem}.{tag}.{ext}")
     return {"video": video, "subtitle": subtitle, "renderer": renderer,
-            "mode": mode, "param": param, "audio": audio, "output": output}
+            "mode": mode, "param": param, "audio": audio, "output": output,
+            "accepted_warnings": warns}
 
 
 # ---------------- 编码 ----------------
@@ -1378,12 +1634,6 @@ def _encode_one_vsfm(task):
     vinfo = probe_video(task["video"], need_frame_count=sequential)
     log(f"VSFilterMod 模式: source={vs_env['source']} video={vinfo['width']}x{vinfo['height']} "
         f"fps={vinfo['fps_num']}/{vinfo['fps_den']} vfr={vinfo['is_vfr']}")
-    if os.path.splitext(task["subtitle"])[1].lower() in (".ass", ".ssa"):
-        for lvl, msg in inspect_ass_subtitle(task["subtitle"]):
-            log(f"[字幕预检/{lvl}] {msg}")
-            if lvl == "warn":
-                with lock:
-                    stderr_buf.append(f"预检警告: {msg}")
 
     uid = f"{os.getpid()}-{int(time.time() * 1000)}"
     # 2-pass 的 .mbtree 可能达数 GB, 必须放在磁盘而不是 /tmp(tmpfs), 见 _work_tmpdir
@@ -1465,7 +1715,24 @@ def _encode_one_vsfm(task):
 
 def encode_one(task):
     """执行单个任务 (后台线程调用), 返回退出码."""
-    if task.get("subtitle") and task.get("renderer") == "vsfm":
+    sub = task.get("subtitle")
+    if sub and os.path.splitext(sub)[1].lower() in (".ass", ".ssa"):
+        changed = False
+        accepted = task.get("accepted_warnings")
+        for lvl, msg in inspect_ass_subtitle(sub, task.get("renderer", "vsfm")):
+            log(f"[字幕预检/{lvl}] {os.path.basename(sub)}: {msg}")
+            if lvl == "warn":
+                with lock:
+                    stderr_buf.extend(("预检警告: " + msg).splitlines())
+                if accepted is not None and msg not in accepted:
+                    changed = True
+        if changed:
+            msg = "排队后出现新的字幕预检警告，已跳过本任务，请检查后重新入队"
+            log(msg)
+            with lock:
+                stderr_buf.append(msg)
+            return 1
+    if sub and task.get("renderer") == "vsfm":
         return _encode_one_vsfm(task)
     if task["mode"] == "2pass":
         workdir = _work_tmpdir(task["video"])
@@ -1521,10 +1788,59 @@ def parse_args(argv):
     return video, subtitle
 
 
+def check_subtitles(argv):
+    import argparse
+    parser = argparse.ArgumentParser(prog="encode --check", description="仅检查 ASS/SSA 特效、资源和字体，不压制")
+    parser.add_argument("--renderer", choices=("vsfm", "libass"), default="vsfm")
+    parser.add_argument("subtitles", nargs="*", metavar="字幕.ass", help="不指定文件时检查当前目录的 ASS/SSA")
+    args = parser.parse_args(argv)
+    if not args.subtitles:
+        args.subtitles = sorted(name for name in os.listdir(".")
+                                if not name.startswith(".") and name.lower().endswith((".ass", ".ssa"))
+                                and os.path.isfile(name))
+        if not args.subtitles:
+            print("[warn] 当前目录没有 ASS/SSA 字幕")
+            return 1
+    failed = False
+    if args.renderer == "vsfm":
+        env = detect_vs_env()
+        if not env["available"]:
+            print("[warn] [环境] VSFilterMod 不可用:", env["reason"])
+            failed = True
+        else:
+            print("[info] VSFilterMod / TextSubMod 可用")
+    else:
+        filters = subprocess.run(["ffmpeg", "-hide_banner", "-filters"],
+                                 capture_output=True, text=True)
+        if filters.returncode or not re.search(r"(?m)^\s*\S+\s+ass\s+V->V", filters.stdout):
+            print("[warn] [环境] FFmpeg 缺少 libass 的 ass 滤镜")
+            failed = True
+        else:
+            print("[info] FFmpeg / libass 可用")
+    for path in args.subtitles:
+        print(f"---- {path} ----")
+        if not path.lower().endswith((".ass", ".ssa")) or not os.path.isfile(path):
+            print("[warn] [文件] 请选择存在的 .ass 或 .ssa 文件")
+            failed = True
+            continue
+        issues = inspect_ass_subtitle(path, args.renderer)
+        for level, message in issues:
+            print(f"[{level}] {message}")
+        count = sum(level == "warn" for level, _ in issues)
+        print(f"预检完成，{count} 条警告")
+        failed |= bool(count)
+    return int(failed)
+
+
 def main():
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        print(__doc__)
+        return 0
     if not shutil.which("ffmpeg"):
         eprint(f"{C_RED}未找到 ffmpeg, 请先安装{C_RST}")
         return 1
+    if sys.argv[1:2] == ["--check"]:
+        return check_subtitles(sys.argv[2:])
     preset = parse_args(sys.argv[1:])
     if preset is False:
         return 2

@@ -14,7 +14,7 @@
 - **视频 / 音频分离管线**：视频仅编码（`-an`），音频单独抽取编码，最后 `-c copy` 混流，避免同一进程同时编码音视频导致的时间戳/交错问题。
 - **容器按音频自动选择**：FLAC → `.mkv`（避免 FLAC-in-MP4 在部分播放器卡顿）；其余（copy / AAC / mp4a / mp3 等）→ `.mp4`。
 - **2-pass 分析缓存落盘**：`.mbtree` 可达数 GB，临时文件写入输出同盘的 `.encode_tmp/`（可用环境变量 `ENCODE_TMPDIR` 覆盖），防止 `/tmp`（tmpfs）被写满；第二遍 / 混流失败时**保留分析缓存**便于重跑。
-- **字幕预检**：缺字体、缺失 `\1img` 挂图、无 BOM、不带括号的 `\vc`/`\va` 写法等问题提示。
+- **字幕预检**会显示警告对应的行号和原文。libass 遇到 VSFilterMod 专属标签会提示切换渲染器，跳过贴图检查。VSFilterMod 会校验特效参数、`\1img` 至 `\7img` 的路径和 PNG 可用性（使用 Pillow，未安装时调用 FFmpeg）。
 
 ## 依赖与来源
 
@@ -79,7 +79,7 @@ ninja -C build          # 产物: build/vsfiltermod.so (macOS 为 .dylib)
 
 ### 6. 字体
 
-ASS 所用字体需能被 fontconfig 解析，否则回退到 Droid Sans 等。安装缺失字体，或在字幕 `[Fonts]` 段嵌入字体；脚本压制前会用 `fc-match` 预检并提示缺失字体。
+两种渲染器都会核对样式和行内 `\fn` 引用的字体。脚本使用 fontconfig 的 `fc-list` 查询系统字体，并用 `fc-scan` 读取 ASS `[Fonts]` 段内每个附件的内部字体名称。缺少字体或无法核验时会显示警告。
 
 ### 7. 环境变量
 
@@ -110,9 +110,15 @@ cd <视频目录> && python3 encode.py
 
 # 预填源文件与字幕（字幕传 - 表示不烧录）
 python3 encode.py 00000.m2ts sub.ass
+
+# 仅预检，默认使用 VSFilterMod 检查当前目录的 ASS 和 SSA 文件
+python3 encode.py --check
+python3 encode.py --check --renderer libass sub.ass
 ```
 
 菜单流程：选择视频 → 选择字幕 → 字幕渲染器（VSFilterMod / libass）→ 编码模式 → 参数 → 音频处理。
+
+`--check` 发现警告时返回 1，无警告时返回 0。交互模式下可选「查看全部警告和原文」，按 `q` 返回菜单。完整预检记录也会写入 `encode.log`。
 
 ## 说明
 
