@@ -6,17 +6,14 @@
 
 | 目录 | 说明 |
 | --- | --- |
-| [`encode/`](encode/) | 基于 **ffmpeg + VapourSynth** 的交互式批量压片脚本：任务队列、CRF / 2-pass、VSFilterMod / libass 硬字幕、音轨检测、视频/音频分离混流。主要用于 **Linux 服务器压片，支持 VSFilterMod**；macOS 理论可用，Windows 需 WSL。 |
+| [`encode/`](encode/) | Linux 终端批量压片工具，支持 Windows 下的 WSL。 |
 | [`hardsub_patch/`](hardsub_patch/) | **硬字幕 Rev 小助手（replaceAB）**：局部区段无损替换，仅重压对齐到关键帧的目标区段，其余视频段 copy，原音频整条复用，解决接缝卡顿与音画漂移。**仅支持 Windows**（Tkinter GUI + CLI）。 |
 
-### encode —— 交互式批量压片
+### [encode · 交互式批量压片](encode/README.md)
 
-- 交互式任务队列，可边压边加、暂停 / 清空。
-- 硬字幕双渲染：**VSFilterMod**（完整特效标签：`\glow`、`\mgrad`、`\extrude`、`\1img` 等）与 **libass**。
-- 自动探测 bestsource / FFMS2 / L-SMASH 视频源插件，缺失时回退 ffmpeg 管道。
-- 音轨检测：无法封装进 MP4 的源编码（如 `pcm_bluray`、`dts`）自动转 FLAC。
-- 视频/音频分离管线，最后 `-c copy` 混流；**FLAC 用 mkv、其余用 mp4**，规避 FLAC-in-MP4 播放卡顿。
-- 2-pass 分析缓存落盘（`.encode_tmp/`），避免 `/tmp` 写满；失败时保留缓存便于重跑。
+- 支持 CRF 和 2-pass。压制时可继续添加任务，也可暂停或清空队列。
+- 用 libass 或 VSFilterMod 烧录字幕，压制前可检查特效标签、贴图和字体。
+- 可复制原音轨或按 B 站 Hi-Res 投稿规格转为 FLAC。详见[音轨与封装](encode/README.md#音轨与封装)。
 
 ### hardsub_patch —— 硬字幕 Rev 局部替换
 
