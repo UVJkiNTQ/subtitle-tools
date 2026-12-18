@@ -7,7 +7,7 @@ ffmpeg / VapourSynth 交互式压制脚本 (Python 版, 支持任务队列, 可�
 - 后台工作线程串行执行队列 (每次只压一个), 编码进行中仍可继续添加任务
 - 方向键(↑/↓)选择, Enter 确认, q 取消
 - 编码模式: CRF (默认 23) 或 2-pass (默认 6M)
-- 音频: 复制原音轨 或 转 24bit FLAC (soxr→48kHz, s32p)
+- 音频: 复制音轨或按 B 站 Hi-Res 投稿规格转 FLAC（至少 48 kHz / 24 位）
 - 字幕: 硬字幕烧录, 支持:
     * VSFilterMod (VapourSynth, 完整特效字幕: \glow/\mgrad/\extrude/\1img 等)
     * libass (ffmpeg 原生)
@@ -1314,9 +1314,9 @@ def make_task(video=None, subtitle=None):
                 param, tag = bitrate, bitrate
             step = 4
         elif step == 4:   # 音频处理
-            note = audio_note(video)
-            i = pick("音频处理", ["← 返回上级", "复制原音轨 (copy)", "转 24bit FLAC (soxr→48kHz)"],
-                     header_fn=lambda: [note])
+            info = probe_audio_info(video)
+            notes, options = audio_menu(info)
+            i = pick("音频处理", ["← 返回上级", *options], header_fn=lambda: notes)
             if i < 0:
                 return None
             if i == 0:
@@ -1328,14 +1328,11 @@ def make_task(video=None, subtitle=None):
     # 输出放在视频所在目录, 文件名只用 basename, 避免路径里再嵌子目录
     video_dir = os.path.dirname(video)
     output_stem = os.path.splitext(os.path.basename(video))[0]
-    # FLAC 音频用 mkv 原生封装 (FLAC-in-MP4 在部分播放器会卡顿);
-    # 其余音频 (copy/AAC/m4a/mp3 等) 仍用 mp4
-    if audio == "24bit":
-        use_flac = True
-    else:
-        codec = probe_audio_codec(video)
-        use_flac = bool(codec) and codec not in MP4_COPY_AUDIO_OK
-    ext = "mkv" if use_flac else "mp4"
+    # 与菜单使用同一次探测结果。转码为 FLAC 时使用 MKV，原样复制时使用 MP4。
+    codec = info.get("codec")
+    use_mkv = (audio == "24bit" or (bool(codec) and codec not in MP4_COPY_AUDIO_OK)
+               or _positive_int(info.get("bits")) > 32)
+    ext = "mkv" if use_mkv else "mp4"
     if subtitle:
         # 有字幕时把字幕名并入输出名, 避免同视频不同字幕的任务互相覆盖
         sub_stem = os.path.splitext(os.path.basename(subtitle))[0]
@@ -1369,7 +1366,7 @@ def probe_audio_info(video):
         return {}
     cp = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "a:0",
-         "-show_entries", "stream=codec_name,channels,sample_rate",
+         "-show_entries", "stream=codec_name,channels,sample_rate,bits_per_raw_sample,bits_per_sample",
          "-of", "json", video],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
@@ -1386,46 +1383,98 @@ def probe_audio_info(video):
         "codec": (st.get("codec_name") or "").strip(),
         "channels": st.get("channels") or 0,
         "sample_rate": st.get("sample_rate") or 0,
+        # s32 可能只承载 24 位，AAC 的 fltp 也不代表源音频位深。
+        "bits": _positive_int(st.get("bits_per_raw_sample")) or _positive_int(st.get("bits_per_sample")),
     }
 
 
-def probe_audio_codec(video):
-    """读取源第一条音频流的 codec 名 (如 aac / pcm_bluray); 无音频返回 ''."""
-    return probe_audio_info(video).get("codec", "")
+# https://www.bilibili.com/blackboard/activity-m1vS5T9l2t.html
+BILI_HIRES_CODECS = {
+    "alac", "ape", "dts", "flac", "mlp", "mp4als", "als", "ralf",
+    "shorten", "tak", "wavpack", "wmalossless", "pcm",
+}
+MIN_AUDIO_RATE = 48000
+MIN_AUDIO_BITS = 24
 
 
-def audio_note(video):
-    """给菜单显示的音轨摘要 + 是否需要转码提示."""
-    info = probe_audio_info(video)
-    if not info or not info.get("codec"):
-        return "未检测到音轨"
-    codec = info["codec"]
+def _positive_int(value):
     try:
-        ch = f"{int(info['channels'])}ch"
+        return max(0, int(value))
     except (TypeError, ValueError):
-        ch = ""
-    try:
-        khz = f"{int(info['sample_rate']) // 1000}kHz"
-    except (TypeError, ValueError):
-        khz = ""
-    desc = " / ".join(x for x in (codec, ch, khz) if x)
-    if codec not in MP4_COPY_AUDIO_OK:
-        return f"⚠ 源音轨 {desc}: 无法直接封装进 MP4, 选 copy 会自动转 FLAC"
-    return f"源音轨 {desc}: 可原样复制 (copy)"
+        return 0
+
+
+def _audio_spec(info):
+    codec = info.get("codec", "")
+    rate = _positive_int(info.get("sample_rate"))
+    bits = _positive_int(info.get("bits"))
+    accepted = codec in BILI_HIRES_CODECS or codec.startswith("pcm_")
+    ready = accepted and rate >= MIN_AUDIO_RATE and bits >= MIN_AUDIO_BITS
+    return rate, bits, ready
+
+
+def audio_menu(info):
+    """仅在仍需调整投稿规格时提供第二项，源采样率和位深均不下调。"""
+    codec = info.get("codec")
+    if not codec:
+        return ["未检测到音轨或无法读取音轨信息"], ["复制音轨（源编码未知）"]
+
+    rate, bits, ready = _audio_spec(info)
+    current = f"{rate / 1000:g} kHz" if rate else "采样率未知"
+    depth = f" {bits} bit" if bits else ""
+    source = f"{codec.upper()}{depth} {current}"
+    channels = info.get("channels")
+    layout = f"{channels} 声道" if channels else "声道数未知"
+    notes = [f"源音轨  {source} · {layout}"]
+    target_rate = max(rate, MIN_AUDIO_RATE)
+    target = f"FLAC {max(bits, MIN_AUDIO_BITS)} bit {target_rate / 1000:g} kHz"
+    if bits > 32:
+        # FLAC 最多保存 32 位，不要展示会丢失位深的选项。
+        notes.append("源位深超过 FLAC 的 32 位上限，仅保留原音轨并封装到 MKV。")
+        return notes, [f"复制音轨（保留 {codec.upper()}）"]
+
+    if codec in MP4_COPY_AUDIO_OK:
+        options = [f"复制音轨（保留 {codec.upper()}）"]
+        notes.append("复制音轨时输出 MP4。" if ready or not rate else "复制音轨时输出 MP4，转为 FLAC 时输出 MKV。")
+    else:
+        options = ["复制音轨（自动转码为 FLAC）"]
+        result = target if rate else "FLAC"
+        notes.append(f"源编码未启用 MP4 直拷，将自动转为 {result} 并输出 MKV。")
+
+    if ready:
+        notes.append("源音轨已满足 B 站 Hi-Res 投稿规格，无需提升。")
+    elif not rate:
+        notes.append("无法确认源采样率，已跳过升采样选项。")
+    else:
+        if rate < MIN_AUDIO_RATE:
+            notes.append("使用 SOXR 升采样至 48 kHz。")
+        options.append(f"B 站 Hi-Res（{source} → {target}）")
+    return notes, options
 
 
 def _audio_args(task):
+    # 队列中的文件可能变动，以编码时探测到的音轨为准。
+    info = probe_audio_info(task["video"])
+    codec = info.get("codec")
+    rate, bits, _ = _audio_spec(info)
+    if bits > 32:
+        return ["-c:a", "copy"]
     if task["audio"] == "copy":
-        codec = probe_audio_codec(task["video"])
-        # pcm_bluray / pcm_* / dts 等无法直接封装进 mp4, 强行 copy 会在写文件头时报错
-        if codec and codec not in MP4_COPY_AUDIO_OK:
-            log(f"!! 音频 {codec} 无法直接封装进 mp4, 自动改为 24bit FLAC")
-            with lock:
-                stderr_buf.append(f"音频 {codec} 无法封装进 mp4, 已自动转 FLAC")
-        else:
+        if not codec or codec in MP4_COPY_AUDIO_OK:
             return ["-c:a", "copy"]
-    return ["-af", "aresample=resampler=soxr:osr=48000, aformat=sample_fmts=s32p",
-            "-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+        log(f"!! 音频 {codec} 未启用 MP4 直拷，自动转为 FLAC")
+        with lock:
+            stderr_buf.append(f"音频 {codec} 已自动转为 FLAC")
+
+    target = max(bits, MIN_AUDIO_BITS)
+    args = []
+    if 0 < rate < MIN_AUDIO_RATE:
+        args += ["-af", f"aresample=resampler=soxr:osr={MIN_AUDIO_RATE},aformat=sample_fmts=s32p"]
+    args += ["-c:a", "flac", "-sample_fmt:a", "s32", "-bits_per_raw_sample:a", str(target)]
+    if target > 24:
+        # FFmpeg 默认会把 32 位 FLAC 截成 24 位。
+        args += ["-strict:a", "experimental"]
+    return args
 
 
 def _venc_args(task, vinfo=None):
@@ -1493,10 +1542,7 @@ def build_vs_video_cmd(task, vinfo, out_path, passno=None, passlog=None):
 
 def build_audio_extract_cmd(task, out_path):
     """从源单独抽取/编码音频 (不经 VapourSynth)."""
-    if task["audio"] == "copy" and probe_audio_codec(task["video"]) in MP4_COPY_AUDIO_OK:
-        aargs = ["-c:a", "copy"]
-    else:
-        aargs = _audio_args(task)
+    aargs = _audio_args(task)
     return ["ffmpeg", "-y", "-i", task["video"], "-map", "0:a:0?", "-vn"] + aargs + [out_path]
 
 
@@ -1642,9 +1688,10 @@ def _encode_one_vsfm(task):
     cache_path = os.path.join(workdir, f"encode_vs_{uid}.index")
     passlog = os.path.join(workdir, f"ffmpeg2pass-{uid}")
     video_tmp = os.path.join(workdir, f"video_{uid}.mkv")
-    has_audio = bool(probe_audio_codec(task["video"]))
-    if has_audio:
-        if task["audio"] == "copy" and probe_audio_codec(task["video"]) in MP4_COPY_AUDIO_OK:
+    info = probe_audio_info(task["video"])
+    if info.get("codec"):
+        if (_positive_int(info.get("bits")) > 32 or
+                (task["audio"] == "copy" and info["codec"] in MP4_COPY_AUDIO_OK)):
             audio_tmp = os.path.join(workdir, f"audio_{uid}.mka")
         else:
             audio_tmp = os.path.join(workdir, f"audio_{uid}.flac")
