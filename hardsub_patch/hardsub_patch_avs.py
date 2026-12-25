@@ -261,7 +261,7 @@ def probe_video(path: str) -> tuple[dict[str, Any], float]:
         'stream=index,codec_type,codec_name,width,height,pix_fmt,bit_rate,profile,level,'
         'r_frame_rate,avg_frame_rate,time_base,sample_aspect_ratio,'
         'color_range,color_space,color_transfer,color_primaries,nb_frames',
-        '-show_entries', 'format=duration,bit_rate',
+        '-show_entries', 'format=duration,bit_rate,start_time',
         '-of', 'json',
         path,
     ])
@@ -300,6 +300,12 @@ def probe_video(path: str) -> tuple[dict[str, Any], float]:
     stream['_fps_frac'] = fps_frac
     stream['_fps_str'] = f'{fps_frac.numerator}/{fps_frac.denominator}'
     stream['_duration'] = duration
+    # 容器起始时间（TS/M2TS 常不为 0）。ffmpeg 的 -ss 与播放器时间都以它为零点，
+    # 而 ffprobe 的 packet 时间戳是绝对值，规划分段前需要扣除。
+    try:
+        stream['_start_time'] = float(fmt.get('start_time') or 0.0)
+    except (ValueError, TypeError):
+        stream['_start_time'] = 0.0
     stream['_audio_count'] = len(audio_streams)
     return stream, duration
 
@@ -329,9 +335,18 @@ def check_raw_compatibility(input_stream: dict[str, Any], raw_video: str) -> lis
     return warnings
 
 
-def probe_video_packets(path: str) -> tuple[list[float], list[float]]:
+def probe_video_packets(
+    path: str,
+    time_offset: float = 0.0,
+    info: dict[str, Any] | None = None,
+) -> tuple[list[float], list[float]]:
     """
     仅读取视频流 packet 元数据（不解码视频帧），一次性获取全部帧 PTS 与关键帧 PTS。
+
+    Args:
+        time_offset: 容器起始时间，从全部时间戳中扣除，使结果与 ffmpeg -ss / 播放器时间同一零点。
+        info: 可选输出字典；检测到 open-GOP（关键帧之后解码、却排在它之前显示的帧）时写入
+              info['open_gop'] = True。
 
     Returns:
         (all_pts, kf_times): 升序排列的全部视频帧时间戳列表与关键帧时间戳列表（秒）。
@@ -344,17 +359,24 @@ def probe_video_packets(path: str) -> tuple[list[float], list[float]]:
     ])
     all_pts: list[float] = []
     kf_times: list[float] = []
-    for pkt in data.get('packets', []):
+    last_kf: float | None = None
+    open_gop = False
+    for pkt in data.get('packets', []):   # ffprobe 按解码顺序输出
         t_raw = pkt.get('pts_time') or pkt.get('dts_time')
         if t_raw is None or t_raw == 'N/A':
             continue
         try:
-            ts = float(t_raw)
+            ts = float(t_raw) - time_offset
         except (ValueError, TypeError):
             continue
         all_pts.append(ts)
         if 'K' in (pkt.get('flags') or ''):
             kf_times.append(ts)
+            last_kf = ts
+        elif last_kf is not None and ts < last_kf - 1e-6:
+            open_gop = True
+    if info is not None:
+        info['open_gop'] = open_gop
     all_pts.sort()
     kf_times.sort()
     return all_pts, kf_times
@@ -541,6 +563,17 @@ def _level_str(level: Any) -> str | None:
     return f'{lv // 10}.{lv % 10}'
 
 
+def _hevc_level_str(level: Any) -> str | None:
+    """ffprobe 的 HEVC level 是 general_level_idc (= 30 × level)，如 120 → 4.0、153 → 5.1。"""
+    try:
+        lv = int(level)
+    except (ValueError, TypeError):
+        return None
+    if lv <= 0:
+        return None
+    return f'{lv // 30}.{(lv % 30) // 3}'
+
+
 def _color_args(stream: dict[str, Any]) -> list[str]:
     """提取原片色彩空间、传输特性、色域与色阶范围参数。"""
     args: list[str] = []
@@ -623,7 +656,11 @@ def build_encoder_args(
         if is_nvenc:
             nv_preset = _NVENC_PRESET_MAP.get(preset.lower(), preset)
             args += ['-preset', nv_preset]
-        elif is_x264 or is_x265 or is_qsv:
+        elif is_qsv:
+            # QSV 最快只到 veryfast，传入 ultrafast/superfast 会直接初始化失败
+            qsv_preset = 'veryfast' if preset.lower() in ('ultrafast', 'superfast') else preset
+            args += ['-preset', qsv_preset]
+        elif is_x264 or is_x265:
             args += ['-preset', preset]
 
     # 码率 / 质量控制
@@ -659,7 +696,8 @@ def build_encoder_args(
     elif ('265' in enc_lower or 'hevc' in enc_lower) and profile in _HEVC_PROFILE:
         args += ['-profile:v', _HEVC_PROFILE[profile]]
 
-    level = _level_str(stream.get('level'))
+    is_hevc_enc = '265' in enc_lower or 'hevc' in enc_lower
+    level = (_hevc_level_str if is_hevc_enc else _level_str)(stream.get('level'))
     if level and ('264' in enc_lower or '265' in enc_lower or 'hevc' in enc_lower) and not is_qsv:
         args += ['-level', level]
 
@@ -814,8 +852,11 @@ def _stage_ascii_file(
     target_name: str,
     temp_workdir: str | None = None,
     prefer_hardlink: bool = False,
+    allow_copy: bool = True,
 ) -> str:
     """
+    allow_copy=False 时只尝试短路径与硬链接，不复制文件（用于体积巨大的 RAW 视频）。
+
     将含非 ASCII 字符的文件路径转为纯 ASCII 路径，规避部分 AviSynth 插件的宽字符兼容问题：
     1. 路径本身为纯 ASCII 时直接返回；
     2. 尝试获取 Windows 8.3 短路径；
@@ -842,6 +883,8 @@ def _stage_ascii_file(
                 except OSError:
                     linked = False
             if not linked:
+                if not allow_copy:
+                    return abs_path
                 shutil.copy2(abs_path, dst)
         if dst.isascii():
             return dst
@@ -897,6 +940,17 @@ def build_avs_script_content(
     构造自动 AVS 脚本内容并返回 (avs_text, meta)，便于执行写入或 GUI 预览导出。
     """
     raw_video = os.path.abspath(raw_video)
+    if os.name == 'nt':
+        # 脚本按系统 ANSI 代码页读取；路径含代码页之外的字符（如 GBK 系统上的韩文/emoji）时
+        # LWLibavVideoSource 打不开文件，改用 8.3 短路径或临时硬链接（不复制 RAW）。
+        try:
+            raw_video.encode('mbcs', errors='strict')
+        except UnicodeEncodeError:
+            raw_ext = os.path.splitext(raw_video)[1] or '.mkv'
+            raw_video = _stage_ascii_file(
+                raw_video, f'raw_input{raw_ext}', temp_workdir=temp_workdir,
+                prefer_hardlink=True, allow_copy=False,
+            )
     subtitle_for_avs = _prepare_ascii_subtitle(subtitle_file, temp_workdir=temp_workdir)
 
     vsf_dll = find_vsfiltermod_dll(vsfiltermod_path)
@@ -1096,6 +1150,10 @@ def run_ffmpeg(
                         _emit_progress(progress_callback, pct, stage, f'{cur}/{expected_frames} 帧{spd}')
         process.wait()
     finally:
+        # 任何异常（Ctrl+C、回调或输出报错）都不能留下仍占用临时文件的 ffmpeg 孤儿进程
+        if process.poll() is None:
+            process.kill()
+            process.wait()
         if process.stdout:
             process.stdout.close()
         if process_callback:
@@ -1172,7 +1230,8 @@ def _build_encode_cmd(
         assert subtitle_file is not None
         safe_sub = _escape_subtitles_filter_path(subtitle_file)
         vf_parts = [
-            f"subtitles='{safe_sub}'",
+            # 单引号内反斜杠不转义，字面单引号须写成 '\''（先闭合、转义、再重开）
+            "subtitles='" + safe_sub.replace("'", "'\\''") + "'",
             f'fps={fps_str}',
             f'trim=start={seek_start:.6f}:end={seek_end:.6f}',
             'setpts=PTS-STARTPTS',
@@ -1191,6 +1250,19 @@ def _build_encode_cmd(
         cmd += ['-f', output_format]
     cmd.append(output_path)
     return cmd
+
+
+def _count_video_packets(path: str) -> int | None:
+    """统计分段文件的视频 packet 数（不解码）；探测失败返回 None，不影响主流程。"""
+    try:
+        data = run_ffprobe_json([
+            '-select_streams', 'v:0', '-count_packets',
+            '-show_entries', 'stream=nb_read_packets',
+            '-of', 'json', path,
+        ])
+        return int(data['streams'][0]['nb_read_packets'])
+    except Exception:
+        return None
 
 
 def _resolve_lwi_cachefile(raw_video: str, tmp: str) -> str | None:
@@ -1285,9 +1357,18 @@ def patch_video_multi(
 
     _emit_progress(progress_callback, 5.0, '扫描关键帧', '读取容器帧索引...')
     print('扫描关键帧与帧索引...')
-    all_pts, kf_times = probe_video_packets(input_video)
+    start_time = float(stream.get('_start_time') or 0.0)
+    if abs(start_time) > 1e-6:
+        print(f'容器起始时间为 {start_time:.3f}s，已按播放时间（从 0 起）对齐关键帧。')
+    packet_info: dict[str, Any] = {}
+    all_pts, kf_times = probe_video_packets(input_video, time_offset=start_time, info=packet_info)
     if not kf_times:
         kf_times = [0.0]
+    if packet_info.get('open_gop'):
+        print(
+            '警告：原片使用 open-GOP（x265 默认），关键帧后的前导帧依赖上一个 GOP，'
+            '无损切分的接缝处可能出现花屏、重复帧或丢帧，请重点检查替换区段两端。'
+        )
 
     if gop == 0:
         detected_gop = detect_gop_size(kf_times, fps)
@@ -1465,6 +1546,13 @@ def _execute_segment_plan(
                 expected_frames=f_count,
                 stage_label=label,
             )
+            copied = _count_video_packets(seg_path)
+            if copied is not None and copied != f_count:
+                print(
+                    f'警告：分段 {idx} 无损复制得到 {copied} 帧，规划为 {f_count} 帧。'
+                    '切点可能没有落在预期关键帧上，成品在该接缝处可能丢帧/重复帧并导致音画不同步，'
+                    '请检查输出。'
+                )
         else:
             avs_pretrimmed = False
             eff_use_avs = use_avs
@@ -1632,6 +1720,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     """命令行程序主入口。"""
+    # 输出被重定向到 GBK 等编码时，✅ 之类的字符不能让已完成的任务以报错退出
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors='replace')
+        except (AttributeError, ValueError):
+            pass
     parser = _build_cli_parser()
     args = parser.parse_args(argv)
 

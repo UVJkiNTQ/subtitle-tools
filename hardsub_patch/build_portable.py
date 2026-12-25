@@ -46,14 +46,14 @@ def _render_readme(include_ffmpeg: bool) -> str:
         '2. 使用步骤\n'
         '   - 输入视频：选择需要局部替换（Rev）的已压制硬字幕视频。\n'
         '   - 替换区间：填写需要重新压制的起止时间（如 0:01:23.45 或纯秒数 83.45）。\n'
-        '   - 默认勾选「使用 AVS 脚本」+「自动生成 AVS 脚本（LSMASHSource + VSFilterMod）」：\n'
+        '   - 渲染模式默认为「自动 AVS」（LSMASHSource + VSFilterMod，自动生成脚本）：\n'
         '     - RAW 视频：选择对应的无字幕源片。\n'
         '     - 字幕文件：选择修改后的 .ass / .ssa / .srt 字幕（支持中文路径与 VSFilterMod 扩展标签）。\n'
         '     - VSFilterMod：已自动指向内置 runtime\\VSFilterMod.dll，无需修改。\n'
         '   - 输出文件：推荐输出 .mkv，点击「开始处理」即可。\n\n'
         '3. 注意事项\n'
         '   - 请勿删除或移动同目录下的 runtime 文件夹。\n'
-        '   - 可点击界面上的「检测环境」按钮确认组件识别状态。\n'
+        '   - 可点击界面上的「环境详情」确认组件识别状态。\n'
         '   - 字幕所用字体仍需已在当前 Windows 系统中安装。\n'
     )
 

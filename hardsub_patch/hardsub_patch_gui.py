@@ -20,6 +20,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -39,6 +40,7 @@ from hardsub_patch_avs import (
     parse_time,
     patch_video_multi,
     probe_video,
+    _write_avs_text,
 )
 
 
@@ -290,6 +292,9 @@ class App:
         self.percent_var = tk.StringVar(value='0%')
         self.queue: queue.Queue[str] = queue.Queue()
         self.running = False
+        self.worker: threading.Thread | None = None
+        self.closing = False
+        self.close_deadline = 0.0
         self.cancel_event = threading.Event()
         self.active_process: subprocess.Popen[str] | None = None
         self.process_lock = threading.Lock()
@@ -1125,7 +1130,9 @@ class App:
                 )
                 self.root.after(0, lambda: self._set_input_probe_result(stream, duration, summary, ok=True))
             except Exception as exc:
-                self.root.after(0, lambda: self._set_input_probe_result(None, None, f'读取失败: {exc}', ok=False))
+                # exc 在 except 块结束后即被解除绑定，必须先求值再交给主线程回调
+                message = f'读取失败: {exc}'
+                self.root.after(0, lambda: self._set_input_probe_result(None, None, message, ok=False))
 
         threading.Thread(target=_probe, daemon=True).start()
 
@@ -1245,8 +1252,8 @@ class App:
                 filetypes=[('AVS 脚本', '*.avs'), ('所有文件', '*.*')],
             )
             if out:
-                with open(out, 'w', encoding='utf-8') as f:
-                    f.write(content)
+                # 与实际运行时相同的编码规则（含中文路径时写系统 ANSI），导出的脚本才能直接使用
+                _write_avs_text(out, content)
                 messagebox.showinfo('导出成功', f'已保存到：\n{out}', parent=win)
 
         FlatButton(
@@ -1375,9 +1382,10 @@ class App:
 
     # ==================== 校验、执行与持久化 ====================
 
-    def _collect_target_intervals(self) -> list[tuple[str, str]] | None:
+    def _collect_target_intervals(self) -> list[tuple[str | float, str | float]] | None:
         if self.intervals:
-            return [(s, e) for s, e, _, _ in self.intervals]
+            # 传解析后的秒数；显示用的字符串只保留 10 ms 精度，会把区间取整到别的 GOP
+            return [(s_sec, e_sec) for _, _, s_sec, e_sec in self.intervals]
 
         s_str = self.start_var.get().strip()
         e_str = self.end_var.get().strip()
@@ -1527,7 +1535,8 @@ class App:
         self.btn_cancel.set_text('取消')
         self.queue.put(f'========== 开始处理（共 {len(intervals)} 个目标区间）==========')
 
-        threading.Thread(target=self._worker_thread, args=(params,), daemon=True).start()
+        self.worker = threading.Thread(target=self._worker_thread, args=(params,), daemon=True)
+        self.worker.start()
 
     def _worker_thread(self, params: dict[str, Any]) -> None:
         original_stdout = sys.stdout
@@ -1570,6 +1579,8 @@ class App:
 
     def _on_processing_done(self, status: str, err_msg: str, output_video: str) -> None:
         self.running = False
+        if self.closing:
+            return   # 窗口正在关闭，由 _close_when_worker_done 负责销毁，不再弹窗
         self.btn_start.set_enabled(True)
         self.btn_start.set_text('开始处理')
         self.btn_cancel.set_enabled(False)
@@ -1589,11 +1600,26 @@ class App:
             messagebox.showerror('处理失败', f'处理过程中发生错误：\n{err_msg}')
 
     def on_close(self) -> None:
+        if self.closing:
+            return
         self._save_current_preferences()
         if self.running:
             if not messagebox.askyesno('确认退出', '当前仍有处理任务在运行，确定要终止并退出吗？'):
                 return
+            # 等工作线程结束（终止 FFmpeg 并清理临时目录）后再销毁窗口，
+            # 否则守护线程随解释器退出被强杀，会在 %TEMP% 留下整片大小的分段文件。
+            self.closing = True
             self.cancel_processing()
+            self.close_deadline = time.monotonic() + 15.0
+            self._close_when_worker_done()
+            return
+        self.root.destroy()
+
+    def _close_when_worker_done(self) -> None:
+        worker = self.worker
+        if worker is not None and worker.is_alive() and time.monotonic() < self.close_deadline:
+            self.root.after(100, self._close_when_worker_done)
+            return
         self.root.destroy()
 
 
