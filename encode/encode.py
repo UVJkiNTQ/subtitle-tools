@@ -47,7 +47,8 @@ import tty
 from collections import deque
 
 VIDEO_EXTS = ("mp4", "mkv", "avi", "mov", "webm", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg")
-SUB_EXTS = ("srt", "ass", "ssa", "vtt", "sup")
+# 仅文本字幕: libass / VSFilterMod 无法烧录 .sup (PGS) 等图形字幕
+SUB_EXTS = ("srt", "ass", "ssa", "vtt")
 VSFM_SUB_EXTS = (".ass", ".ssa", ".srt")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -77,7 +78,8 @@ def get_key(timeout=None):
             if not r:
                 return None
         ch = os.read(fd, 1)
-        if ch == b"\x1b":
+        # 方向键的后续字节紧随 ESC 到达; 单独按 ESC 时不能阻塞到下一次按键
+        if ch == b"\x1b" and select.select([fd], [], [], 0.05)[0]:
             ch += os.read(fd, 2)
         return ch
     finally:
@@ -106,15 +108,17 @@ def pick(title, items, header_fn=None):
                 sys.stdout.write("\n")
             for i, it in enumerate(menu):
                 sys.stdout.write(f"{C_CYN}▸ {it}{C_RST}\n" if i == sel else f"  {it}\n")
-            sys.stdout.write("\033[30m(↑/↓ 移动, Enter 确认, q 退出)\033[0m\n")
+            sys.stdout.write("\033[90m(↑/↓ 移动, Enter 确认, q 退出)\033[0m\n")
             sys.stdout.flush()
             k = get_key(0.5)   # 空闲 0.5s 自动重绘, 刷新后台编码进度
             if k is None:
                 continue
-            if k == b"\x1b[A":
+            if k in (b"\x1b[A", b"\x1bOA"):
                 sel = (sel - 1) % n
-            elif k == b"\x1b[B":
+            elif k in (b"\x1b[B", b"\x1bOB"):
                 sel = (sel + 1) % n
+            elif k == b"\x03":   # raw 模式下 Ctrl+C 只是普通字节, 不会产生 SIGINT
+                raise KeyboardInterrupt
             elif k in (b"\r", b"\n"):
                 return sel
             elif k in (b"q", b"Q"):
@@ -133,6 +137,7 @@ def ask(prompt, default):
     sys.stdout.write(prompt)
     sys.stdout.flush()
     try:
+        tty.setraw(fd)
         while True:
             r, _, _ = select.select([fd], [], [], None)
             if not r:
@@ -167,10 +172,10 @@ def ask(prompt, default):
 
 
 def list_files(exts):
-    fs = []
-    for e in exts:
-        fs += glob.glob(f"*.{e}")
-    return sorted(fs)
+    suffixes = tuple(f".{e}" for e in exts)
+    # 扩展名不区分大小写 (.MKV / .ASS); 跳过隐藏文件 (含本脚本的临时 BOM 字幕副本)
+    return sorted(f for f in os.listdir(".")
+                  if not f.startswith(".") and f.lower().endswith(suffixes) and os.path.isfile(f))
 
 
 # ---------------- VapourSynth / VSFilterMod 支持 ----------------
@@ -494,7 +499,7 @@ def write_vpy_script(task, vs_env, vinfo, vpy_path, cache_path):
         raw_pix = "yuv420p10le" if is_10bit else "yuv420p"
         vs_fmt = "vs.YUV420P10" if is_10bit else "vs.YUV420P8"
         bps = 2 if is_10bit else 1
-        ff_dec = ["ffmpeg", "-v", "error", "-i", video_abs, "-map", "0:v:0"]
+        ff_dec = ["ffmpeg", "-nostdin", "-v", "error", "-i", video_abs, "-map", "0:v:0"]
         if w != w_even or h != h_even:
             ff_dec += ["-vf", f"pad={w_even}:{h_even}:0:0"]
         if vinfo.get("is_vfr"):
@@ -617,7 +622,7 @@ def _stream_stderr(stream, logf, prefix=""):
             try:
                 logf.write(raw)
                 logf.flush()
-            except OSError:
+            except (OSError, ValueError):   # ValueError: 日志文件已被关闭
                 pass
         line = raw.decode("utf-8", "replace").rstrip("\r\n")
         line = ANSI_RE.sub("", line).strip()
@@ -650,25 +655,45 @@ def _terminate_procs(plist):
                 pass
 
 
+def _register_procs(plist):
+    """登记活跃子进程. 主线程退出时先置 stop_event 再读取 procs, 这里登记后复查
+    stop_event, 保证两步之间启动的子进程也会被终止, 不会成为孤儿进程."""
+    with lock:
+        progress.clear()
+        stderr_buf.clear()
+        procs[:] = plist
+    if stop_event.is_set():
+        _terminate_procs(plist)
+
+
+def _reap(p, timeout=2):
+    """等待子进程结束; 超时则先 terminate 再 kill, 保证一定返回退出码."""
+    for stop in (p.terminate, p.kill):
+        try:
+            return p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop()
+    return p.wait()
+
+
 def run_ffmpeg(cmd):
     """后台执行 ffmpeg: stderr 进 encode.log + 环形缓冲(顶置状态区显示), 进度经 -progress 解析."""
     cmd = cmd + ["-progress", "pipe:1", "-nostats", "-hide_banner"]
     log("$ " + " ".join(cmd))
-    logf = open(LOG_PATH, "ab")
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    with lock:
-        progress.clear()
-        stderr_buf.clear()
-        procs[:] = [p]
-
-    rt = threading.Thread(target=_stream_stderr, args=(p.stderr, logf, "ffmpeg: "), daemon=True)
-    rt.start()
-    _read_ffmpeg_progress(p.stdout)
-    rc = p.wait()
-    rt.join(timeout=2)
-    logf.close()
-    with lock:
-        procs.clear()
+    with open(LOG_PATH, "ab") as logf:
+        # stdin 必须断开: 否则 ffmpeg 会与菜单争抢终端按键, 抢到 q 时会提前结束编码
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            _register_procs([p])
+            rt = threading.Thread(target=_stream_stderr, args=(p.stderr, logf, "ffmpeg: "), daemon=True)
+            rt.start()
+            _read_ffmpeg_progress(p.stdout)
+            rc = p.wait()
+            rt.join(timeout=2)
+        finally:
+            with lock:
+                procs.clear()
     return rc
 
 
@@ -681,44 +706,34 @@ def run_vs_ffmpeg(vpy_path, ff_cmd, sequential=False):
     ff_cmd = ff_cmd + ["-progress", "pipe:1", "-nostats", "-hide_banner"]
     log("$ " + " ".join(vp_cmd) + " | " + " ".join(ff_cmd))
 
-    logf = open(LOG_PATH, "ab")
-    vp = subprocess.Popen(vp_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        ff = subprocess.Popen(ff_cmd, stdin=vp.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except Exception:
-        vp.stdout.close()
-        _terminate_procs([vp])
-        vp.wait()
-        logf.close()
-        raise
-    # 父进程必须关闭写端副本, 否则 ffmpeg 提前退出时 vspipe 收不到 SIGPIPE
-    vp.stdout.close()
-
-    with lock:
-        progress.clear()
-        stderr_buf.clear()
-        procs[:] = [vp, ff]
-
-    t_vp = threading.Thread(target=_stream_stderr, args=(vp.stderr, logf, "vspipe: "), daemon=True)
-    t_ff = threading.Thread(target=_stream_stderr, args=(ff.stderr, logf, "ffmpeg: "), daemon=True)
-    t_vp.start()
-    t_ff.start()
-
-    _read_ffmpeg_progress(ff.stdout)
-    ff_rc = ff.wait()
-    if vp.poll() is None:
-        # ffmpeg 已结束 (可能出错提前退出), 确保 vspipe 不挂起
+    with open(LOG_PATH, "ab") as logf:
+        vp = subprocess.Popen(vp_cmd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            vp.wait(timeout=2)
-        except subprocess.TimeoutExpired:
+            ff = subprocess.Popen(ff_cmd, stdin=vp.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except Exception:
+            vp.stdout.close()
             _terminate_procs([vp])
-            vp.wait(timeout=2)
-    vp_rc = vp.wait()
-    t_vp.join(timeout=2)
-    t_ff.join(timeout=2)
-    logf.close()
-    with lock:
-        procs.clear()
+            _reap(vp)
+            raise
+        # 父进程必须关闭写端副本, 否则 ffmpeg 提前退出时 vspipe 收不到 SIGPIPE
+        vp.stdout.close()
+        try:
+            _register_procs([vp, ff])
+            t_vp = threading.Thread(target=_stream_stderr, args=(vp.stderr, logf, "vspipe: "), daemon=True)
+            t_ff = threading.Thread(target=_stream_stderr, args=(ff.stderr, logf, "ffmpeg: "), daemon=True)
+            t_vp.start()
+            t_ff.start()
+
+            _read_ffmpeg_progress(ff.stdout)
+            ff_rc = ff.wait()
+            # ffmpeg 已结束 (可能出错提前退出), 确保 vspipe 不挂起
+            vp_rc = _reap(vp)
+            t_vp.join(timeout=2)
+            t_ff.join(timeout=2)
+        finally:
+            with lock:
+                procs.clear()
     return ff_rc if ff_rc != 0 else vp_rc
 
 
@@ -762,8 +777,8 @@ def status_lines():
         pp = dict(progress)
         plist = list(pending)
         dn = len(done)
+        ok = sum(1 for _, rc in done if rc == 0)
         sdl = list(stderr_buf)
-    ok = sum(1 for _, rc in done if rc == 0)
     lines = []
     if cur:
         rtag = ""
@@ -1302,15 +1317,17 @@ def make_task(video=None, subtitle=None):
                 if not re.fullmatch(r"\d+", crf) or not (0 <= int(crf) <= 51):
                     eprint(f"{C_RED}无效的 CRF 值: {crf}{C_RST}")
                     continue
+                crf = str(int(crf))   # 去掉前导 0, 避免输出名出现 crf023
                 param, tag = crf, f"crf{crf}"
             else:
                 bitrate = ask("目标码率 (如 6M / 6000k, 默认 6M, ESC 返回): ", "6M")
                 if bitrate is None:
                     step = 2
                     continue
-                if not re.fullmatch(r"\d+\s*[kKmM]?", bitrate):
+                if not re.fullmatch(r"0*[1-9]\d*\s*[kKmM]?", bitrate):
                     eprint(f"{C_RED}无效的码率: {bitrate}{C_RST}")
                     continue
+                bitrate = re.sub(r"\s+", "", bitrate)   # "6 M" 不是合法的 -b:v 值
                 param, tag = bitrate, bitrate
             step = 4
         elif step == 4:   # 音频处理
@@ -1504,7 +1521,6 @@ def build_cmd(task, passno=None, passlog=None):
         ext = os.path.splitext(v["subtitle"])[1].lower()
         filt = "ass" if ext in (".ass", ".ssa") else "subtitles"
         vf = ["-vf", f"{filt}={_escape_ff_filter_path(v['subtitle'])}"]
-    aargs = _audio_args(v)
 
     cmd = ["ffmpeg", "-y", "-i", v["video"]] + vf
     if passno == 1:
@@ -1513,11 +1529,13 @@ def build_cmd(task, passno=None, passlog=None):
             cmd += ["-passlogfile", passlog]
         cmd += ["-an", "-f", "null", "/dev/null"]
     else:
-        cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0"] + venc + aargs
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0"] + venc + _audio_args(v)
         if passno == 2:
             cmd += ["-pass", "2"]
             if passlog:
                 cmd += ["-passlogfile", passlog]
+        if v["output"].lower().endswith(".mp4"):
+            cmd += ["-movflags", "+faststart"]
         cmd += [v["output"]]
     return cmd
 
@@ -1561,27 +1579,7 @@ def build_final_mux_cmd(task, video_tmp, audio_tmp):
     return cmd
 
 
-def build_vs_ffmpeg_cmd(task, vinfo, passno=None, passlog=None):
-    """组装 VapourSynth 管道模式下的 ffmpeg 编码参数 (input 0 = y4m stdin, input 1 = 原视频)."""
-    v = task
-    venc = _venc_args(v, vinfo=vinfo)
-    aargs = _audio_args(v)
-
-    cmd = ["ffmpeg", "-y", "-f", "yuv4mpegpipe", "-i", "-"]
-    if passno == 1:
-        cmd += ["-map", "0:v:0"] + venc + ["-pass", "1"]
-        if passlog:
-            cmd += ["-passlogfile", passlog]
-        cmd += ["-an", "-f", "null", "/dev/null"]
-    else:
-        cmd += ["-i", v["video"], "-map", "0:v:0", "-map", "1:a:0?", "-map_metadata", "1"]
-        cmd += venc + aargs
-        if passno == 2:
-            cmd += ["-pass", "2"]
-            if passlog:
-                cmd += ["-passlogfile", passlog]
-        cmd += [v["output"]]
-    return cmd
+AUTO_TMP_NAME = ".encode_tmp"
 
 
 def _rm_files(paths):
@@ -1598,7 +1596,13 @@ def _rm_passlog(passlog):
     _rm_files((f"{passlog}-0.log", f"{passlog}-0.log.mbtree"))
 
 
-AUTO_TMP_NAME = ".encode_tmp"
+def _rm_auto_tmpdir(workdir):
+    """删除自动创建且已清空的 .encode_tmp (非空或用户指定的目录保持不动)."""
+    if os.path.basename(workdir) == AUTO_TMP_NAME:
+        try:
+            os.rmdir(workdir)
+        except OSError:
+            pass
 
 
 def _work_tmpdir(video):
@@ -1700,12 +1704,14 @@ def _encode_one_vsfm(task):
     effective_sub, tmp_bom_sub = _prepare_vsfm_subtitle(task["subtitle"], uid)
     task_for_vpy = dict(task, subtitle=effective_sub)
 
+    two_pass = task["mode"] == "2pass"
+    total = 4 if two_pass else 3
     keep = False
     try:
         write_vpy_script(task_for_vpy, vs_env, vinfo, vpy_path, cache_path)
         # 1) 仅视频编码 (不碰音频)
-        if task["mode"] == "2pass":
-            log("[1/3] 第一遍 (VapourSynth + VSFilterMod 分析)...")
+        if two_pass:
+            log("[1/4] 第一遍 (VapourSynth + VSFilterMod 分析)...")
             rc = run_vs_ffmpeg(
                 vpy_path,
                 build_vs_video_cmd(task, vinfo, video_tmp, passno=1, passlog=passlog),
@@ -1713,7 +1719,7 @@ def _encode_one_vsfm(task):
             )
             if rc != 0:
                 return rc
-            log("[2/3] 第二遍 (仅视频编码)...")
+            log("[2/4] 第二遍 (仅视频编码)...")
             rc = run_vs_ffmpeg(
                 vpy_path,
                 build_vs_video_cmd(task, vinfo, video_tmp, passno=2, passlog=passlog),
@@ -1726,38 +1732,41 @@ def _encode_one_vsfm(task):
                 build_vs_video_cmd(task, vinfo, video_tmp),
                 sequential=sequential,
             )
+        # 用户退出导致的中断不保留临时文件 (任务已被主动丢弃)
         if rc != 0:
-            keep = True
-            _log_keep_passlog(passlog, workdir, vpy_path)
+            if two_pass and not stop_event.is_set():
+                # 仅 2-pass 有值得保留的第一遍分析缓存; CRF 失败只剩半截视频, 直接清理
+                keep = True
+                _log_keep_passlog(passlog, workdir, vpy_path)
             return rc
         # 2) 单独抽取/编码音频 (不经 VapourSynth)
         if audio_tmp:
-            log("[2/3] 抽取并编码音频 (独立于视频)...")
+            log(f"[{total - 1}/{total}] 抽取并编码音频 (独立于视频)...")
             rc = run_ffmpeg(build_audio_extract_cmd(task, audio_tmp))
             if rc != 0:
-                keep = True
-                log(f"!! 音频处理失败, 已保留视频与音频临时文件: {workdir}")
+                if not stop_event.is_set():
+                    keep = True
+                    log(f"!! 音频处理失败, 已保留视频与音频临时文件: {workdir}")
                 return rc
         # 3) 视频/音频 copy 混流
-        log("[3/3] 混流 (video copy + audio copy)...")
+        log(f"[{total}/{total}] 混流 (video copy + audio copy)...")
         rc = run_ffmpeg(build_final_mux_cmd(task, video_tmp, audio_tmp))
-        if rc != 0:
+        if rc != 0 and not stop_event.is_set():
             keep = True
             log(f"!! 混流失败, 已保留视频/音频临时文件: {workdir}")
         return rc
     finally:
         if not keep:
             _rm_passlog(passlog)
-            _rm_files((tmp_bom_sub, vpy_path, cache_path, cache_path + ".lwi",
-                       cache_path + ".bsindex", video_tmp, audio_tmp))
-            # bestsource 在 cachepath 指定目录/前缀下可能写出 .bsindex 文件
-            for extra in glob.glob(cache_path + "*"):
-                _rm_files((extra,))
-            if os.path.basename(workdir) == AUTO_TMP_NAME:
-                try:
-                    os.rmdir(workdir)
-                except OSError:
-                    pass
+            _rm_files((tmp_bom_sub, vpy_path, video_tmp, audio_tmp))
+            # 索引缓存: ffms2/lsmas 写单个文件 (可能追加 .lwi 等后缀), BestSource 默认
+            # 在 cachepath 下建目录树。目录名常含 [字幕组] 方括号, 必须 glob.escape。
+            for extra in glob.glob(glob.escape(cache_path) + "*"):
+                if os.path.isdir(extra) and not os.path.islink(extra):
+                    shutil.rmtree(extra, ignore_errors=True)
+                else:
+                    _rm_files((extra,))
+            _rm_auto_tmpdir(workdir)
 
 
 def encode_one(task):
@@ -1786,15 +1795,14 @@ def encode_one(task):
         passlog = os.path.join(workdir, f"ffmpeg2pass-{os.getpid()}")
         log("[1/2] 第一遍 (分析, 含字幕烧录)...")
         rc = run_ffmpeg(build_cmd(task, passno=1, passlog=passlog))
-        if rc != 0:
-            _rm_passlog(passlog)
-            return rc
-        log("[2/2] 第二遍 (编码)...")
-        rc = run_ffmpeg(build_cmd(task, passno=2, passlog=passlog))
-        if rc != 0:
-            _log_keep_passlog(passlog, workdir)
-        else:
-            _rm_passlog(passlog)
+        if rc == 0:
+            log("[2/2] 第二遍 (编码)...")
+            rc = run_ffmpeg(build_cmd(task, passno=2, passlog=passlog))
+            if rc != 0 and not stop_event.is_set():
+                _log_keep_passlog(passlog, workdir)
+                return rc
+        _rm_passlog(passlog)
+        _rm_auto_tmpdir(workdir)
         return rc
     return run_ffmpeg(build_cmd(task))
 
@@ -1804,7 +1812,8 @@ def encode_one(task):
 def enqueue(task):
     """把任务加入队列并打印提示 (输出名与待处理任务重复时给出警告)."""
     with lock:
-        dup = any(x["output"] == task["output"] for x in pending)
+        queued = pending + ([current] if current else [])
+        dup = any(x["output"] == task["output"] for x in queued)
         pending.append(task)
     rdesc = f" [{task['renderer']}]" if task.get("subtitle") else ""
     log(f"加入队列: {task['output']}{rdesc}")
@@ -1831,6 +1840,9 @@ def parse_args(argv):
         subtitle = ""
     if subtitle and not os.path.isfile(subtitle):
         eprint(f"{C_RED}字幕文件不存在: {subtitle}{C_RST}")
+        return False
+    if subtitle and not subtitle.lower().endswith(tuple(f".{e}" for e in SUB_EXTS)):
+        eprint(f"{C_RED}不支持的字幕格式: {subtitle} (支持 {' / '.join(SUB_EXTS)}){C_RST}")
         return False
     return video, subtitle
 
@@ -1891,6 +1903,9 @@ def main():
     preset = parse_args(sys.argv[1:])
     if preset is False:
         return 2
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        eprint(f"{C_RED}交互菜单需要在终端中运行 (stdin/stdout 不是 tty){C_RST}")
+        return 1
     vs_env = detect_vs_env()
     if vs_env["available"]:
         log(f"VapourSynth + VSFilterMod 已就绪 (source={vs_env['source']}, plugin={vs_env['vsfm_plugin'] or 'autoload'})")
@@ -1954,7 +1969,7 @@ def main():
         with lock:
             active_procs = list(procs)
         _terminate_procs(active_procs)
-        wt.join(timeout=2)
+        wt.join(timeout=5)   # 等 worker 清理临时文件
         sys.stdout.write("\033[?25h")
         sys.stdout.flush()
     return 0

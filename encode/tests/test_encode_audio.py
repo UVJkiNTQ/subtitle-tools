@@ -1,5 +1,6 @@
 """Run with python3 -m unittest discover -s tests from encode/."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -99,6 +100,30 @@ class AudioMenu(unittest.TestCase):
                 probe.assert_called_once_with("input.mp4")
                 self.assertEqual(task["audio"], audio)
                 self.assertTrue(task["output"].endswith(ext))
+
+
+class Commands(unittest.TestCase):
+    def test_first_pass_skips_audio_and_mp4_gets_faststart(self):
+        task = dict(video="in.mkv", audio="copy", output="out.mp4",
+                    subtitle="", mode="2pass", param="6M")
+        with patch.object(encode, "probe_audio_info", return_value=dict(codec="aac")) as probe:
+            first = encode.build_cmd(task, passno=1, passlog="log")
+            probe.assert_not_called()
+            second = encode.build_cmd(task, passno=2, passlog="log")
+            mkv = encode.build_cmd(dict(task, output="out.mkv"))
+        self.assertNotIn("-movflags", first)
+        self.assertEqual(second[-3:], ["-movflags", "+faststart", "out.mp4"])
+        self.assertNotIn("-movflags", mkv)
+
+    def test_list_files_ignores_case_and_hidden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(tmp)
+            for name in ["b.MKV", "a.mp4", ".encode_vsfm_1.ass", "c.ASS", "notes.txt"]:
+                Path(name).touch()
+            Path("dir.mkv").mkdir()
+            self.assertEqual(encode.list_files(encode.VIDEO_EXTS), ["a.mp4", "b.MKV"])
+            self.assertEqual(encode.list_files(encode.SUB_EXTS), ["c.ASS"])
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")

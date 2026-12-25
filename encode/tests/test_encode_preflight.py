@@ -2,6 +2,7 @@
 import base64
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -42,6 +43,8 @@ class Effects(unittest.TestCase):
 
     def test_absolute_and_fallback(self):
         self.assertEqual(self.check(fr"\5img({self.png.absolute()})")[0][0], "info")
+        if not shutil.which("ffmpeg"):
+            self.skipTest("FFmpeg fallback requires ffmpeg")
         with patch.dict(sys.modules, {"PIL": None}):
             self.assertEqual(self.check(fr"\6img({self.png.name})")[0][0], "info")
 
